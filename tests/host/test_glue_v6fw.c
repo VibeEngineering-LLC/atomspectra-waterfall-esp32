@@ -334,7 +334,7 @@ static void web_build_export_name(char *buf, size_t len, const char *base)
 #endif
 void *heap_caps_malloc(size_t n, uint32_t caps) { (void)caps; return malloc(n); }
 static void *heap_caps_calloc(size_t nm, size_t sz, uint32_t caps) { (void)caps; return calloc(nm, sz); }
-static void  heap_caps_free(void *p) { free(p); }
+void  heap_caps_free(void *p) { free(p); }
 
 /* Spectrum helpers */
 bool spectrum_get_meta(spectrum_data_t *sp)
