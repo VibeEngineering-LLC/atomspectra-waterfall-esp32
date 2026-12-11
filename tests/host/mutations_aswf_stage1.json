@@ -1,0 +1,13 @@
+[
+ {"name": "S1_wall_clock", "header": "wf_write_plan.h", "test": "test_wf_write_plan.c", "old": "return now_us - last_us >= WF_FSYNC_PERIOD_US;", "new": "return now_us - last_us == WF_FSYNC_PERIOD_US;", "expect": "test_fsync_monotonic"},
+ {"name": "S2_ignore_fsync_rc", "header": "wf_write_plan.h", "test": "test_wf_write_plan.c", "old": "if (fsync_rc != 0) r |= WF_FIN_FSYNC;", "new": "(void)fsync_rc;", "expect": "test_fin_fsync_code"},
+ {"name": "S3_ignore_size", "header": "wf_write_plan.h", "test": "test_wf_write_plan.c", "old": "if (!stat_ok || actual_size != expected_size) r |= WF_FIN_SIZE;", "new": "(void)stat_ok; (void)actual_size; (void)expected_size;", "expect": "test_fin_size_and_codes"},
+ {"name": "S4_no_pause", "header": "wf_write_plan.h", "test": "test_wf_write_plan.c", "old": "return b->fails == 0u || now_us >= b->next_try_us;", "new": "(void)b; (void)now_us; return true;", "expect": "test_open_backoff"},
+ {"name": "S5_commit_before_header", "header": "wf_write_plan.h", "test": "test_wf_write_plan.c", "old": "(*seg_seq)++;\n", "new": "(*seg_seq)++;\n    o->commit(ctx, *seg_seq);\n", "expect": "test_open_order"},
+ {"name": "S6_no_sat_lost", "header": "wf_write_plan.h", "test": "test_wf_write_plan.c", "old": "(*sat_ch)++;", "new": "", "expect": "test_sat_clip"},
+ {"name": "S7_wrap_add", "header": "wf_write_plan.h", "test": "test_wf_write_plan.c", "old": "if (over > UINT32_MAX - *sat_lost)", "new": "if (0)", "expect": "test_sat_saturates"},
+ {"name": "S8_write_zero_row", "header": "wf_write_plan.h", "test": "test_wf_write_plan.c", "old": "if (snap_valid) return false;", "new": "if (snap_valid || channels) return false;", "expect": "test_no_zero_row"},
+ {"name": "S9_no_finalize_on_change", "header": "wf_write_plan.h", "test": "test_wf_write_plan.c", "old": "if (seg_interval != cur_interval) return true;", "new": "(void)seg_interval; (void)cur_interval;", "expect": "test_params_changed"},
+ {"name": "S10_no_epoch_check", "header": "wf_write_plan.h", "test": "test_wf_write_plan.c", "old": "return row_epoch == cur_epoch;", "new": "(void)row_epoch; (void)cur_epoch; return true;", "expect": "test_row_epoch"},
+ {"name": "S11_status_448", "header": "wf_write_plan.h", "test": "test_wf_write_plan.c", "old": "#define WF_STATUS_BUF 768", "new": "#define WF_STATUS_BUF 448", "expect": "test_status_buf"}
+]

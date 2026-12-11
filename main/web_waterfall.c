@@ -8,6 +8,7 @@
 #include "http_gate_budget.h" // P-009 (sweep-A): единый бюджет ожидания HEAVY-слота
 #include "calib_export.h"     // R7 (sweep-A): признак «калибровка есть» в файловых выводах
 #include "wf_export_plan.h"   // #FW-19 (sweep-A): экспорт n42 полной истории (host-pure)
+#include "wf_write_plan.h"    // WF_STATUS_BUF
 #include "wf_seg_pin.h"       // #REC-12 (sweep-A): WF_PIN_NONE для pull-пина h_segment
 #include "esp_http_server.h"
 #include "esp_heap_caps.h"
@@ -160,7 +161,7 @@ static esp_err_t h_status(httpd_req_t *req)
 {
     wf_status_t s;
     spectrogram_get_status(&s);
-    char buf[448];
+    char buf[WF_STATUS_BUF];
     int n = snprintf(buf, sizeof(buf),
         "{\"recording\":%s,\"persist\":%s,\"flash_full\":%s,\"ready\":%s,"
         "\"interval_sec\":%" PRIu32 ",\"ring_capacity\":%" PRIu32 ",\"ring_count\":%" PRIu32 ","
