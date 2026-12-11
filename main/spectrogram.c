@@ -1916,7 +1916,6 @@ int spectrogram_start(void)
     uint32_t unwritten = s_status.total_rows > s_fs_flushed ? s_status.total_rows - s_fs_flushed : 0;
     UNLOCK();
     v6_end_session(unwritten, false);
-    v6_new_session(false);
     // v3: снимок накопительного спектра → baseline секция каждого сегмента.
     // Под FSLOCK: писатель не должен читать baseline, пока он меняется.
     if (s_baseline) memcpy(s_baseline, s_snap->bins, WF_CHANNELS * sizeof(uint32_t));
@@ -1936,6 +1935,7 @@ int spectrogram_start(void)
     s_status.started_at = time(NULL);
     s_started_uptime_us = esp_timer_get_time();  // #FW-21: монотонная база elapsed_sec
     s_status.recording  = true;            // старые сегменты НЕ трогаем (монотонный индекс)
+    v6_new_session(false);                 // ASWF v6: rec_session и эпоха меняются под одним LOCK (export видит их согласованно)
     reg_clear_ranges();                    // #FW-19: нумерация строк сессии снова с 0
     s_wf_epoch++;
     UNLOCK();

@@ -126,8 +126,9 @@ static esp_err_t nvs_get_blob(nvs_handle_t h, const char *k, void *d, size_t *l)
 
 /* ── 6. Semaphore / Lock ──────────────────────────────────────────── */
 typedef void *SemaphoreHandle_t;
-#define LOCK()     ((void)0)
-#define UNLOCK()   ((void)0)
+static int g_lock_depth = 0;
+#define LOCK()     (g_lock_depth++)
+#define UNLOCK()   (g_lock_depth--)
 #define FSLOCK()   ((void)0)
 #define FSUNLOCK() ((void)0)
 
@@ -300,7 +301,16 @@ static void flash_quiet_writer_unlock(void) {}
 
 /* esp_timer stub (если glue/esp_timer.h не даёт реализацию) */
 int64_t glue_now_us;
-uint32_t esp_random(void) { static uint32_t r = 0x5eed1234u; return r += 0x9e3779b9u; }
+static int g_rnd_depth = -1;       /* глубина LOCK в момент последнего вызова esp_random */
+static uint32_t g_rnd_epoch = 0;   /* s_wf_epoch в этот момент (объявлен ниже, поэтому через extern-указатель) */
+static uint32_t *g_rnd_epoch_src = NULL;
+uint32_t esp_random(void)
+{
+    static uint32_t r = 0x5eed1234u;
+    g_rnd_depth = g_lock_depth;
+    if (g_rnd_epoch_src) g_rnd_epoch = *g_rnd_epoch_src;
+    return r += 0x9e3779b9u;
+}
 int64_t esp_timer_get_time(void) { return g_now_us; }
 
 /* HTTP I/O gate */
@@ -749,6 +759,23 @@ static void test_p2_session_mismatch_closes(void)
     CHECK(s_seg_rec_session == s_v6.rec_session, "T7", "row of the new session went into the old file");
 }
 
+/* T8: Start меняет rec_session под LOCK и до s_wf_epoch++ (export берёт их вместе под LOCK) */
+static void test_p2_start_session_under_lock_before_epoch(void)
+{
+    reset_env();
+    g_rnd_epoch_src = &s_wf_epoch;
+    g_rnd_depth = -1;
+    uint32_t epoch_before = s_wf_epoch;
+    s_fs_flushed = s_status.total_rows;
+    int rc = spectrogram_start();
+    CHECK(rc == 0, "T8", "spectrogram_start returned %d", rc);
+    CHECK(g_rnd_depth >= 1, "T8", "new session created outside LOCK (depth=%d)", g_rnd_depth);
+    CHECK(g_rnd_epoch == epoch_before, "T8", "new session created after s_wf_epoch++ (epoch %u -> %u)",
+          (unsigned)epoch_before, (unsigned)g_rnd_epoch);
+    CHECK(s_wf_epoch == epoch_before + 1, "T8", "epoch not incremented");
+    CHECK(g_lock_depth == 0, "T8", "LOCK imbalance %d", g_lock_depth);
+}
+
 int main(void)
 {
     /* Allocate s_row_pack and s_snap used by included code */
@@ -762,6 +789,7 @@ int main(void)
     test_p2_start_forced_close_and_session_isolation();
     test_p2_dose_same_in_segment_and_export();
     test_p2_session_mismatch_closes();
+    test_p2_start_session_under_lock_before_epoch();
     if (g_fail_count > 0) {
         printf("\n%d TEST(S) FAILED\n", g_fail_count);
         free(g_out);

@@ -86,8 +86,10 @@ test: $(SRCS) test_util.h test_import_body_plan test_import_tmp_plan test_n42_ti
 
 # aswf-v6 diff-review: настоящие seg_write_row/spectrogram_start/export_snapshot/h_export_aswf (дословно из main/*.c через glue_fw/extract_fn.py) с заглушками IDF
 glue_fw/gen/fn_spectrogram.inc: ../../main/spectrogram.c glue_fw/extract_fn.py
+	@mkdir -p glue_fw/gen
 	python3 glue_fw/extract_fn.py ../../main/spectrogram.c seg_write_row spectrogram_start spectrogram_export_snapshot spectrogram_compute_dose_rate > $@
 glue_fw/gen/fn_export.inc: ../../main/web_waterfall.c glue_fw/extract_fn.py
+	@mkdir -p glue_fw/gen
 	python3 glue_fw/extract_fn.py ../../main/web_waterfall.c h_export_aswf > $@
 test_glue_v6fw: test_glue_v6fw.c glue_fw/gen/fn_spectrogram.inc glue_fw/gen/fn_export.inc ../../main/wf_v6_fw.inc ../../main/wf_v6_plan.h
 	$(CC) -std=gnu11 -Wall -Wextra -O2 -Iglue -I. -I../../main -Iglue_fw -o test_glue_v6fw test_glue_v6fw.c -lm
