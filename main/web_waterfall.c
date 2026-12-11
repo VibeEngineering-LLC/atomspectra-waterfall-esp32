@@ -8,6 +8,8 @@
 #include "http_gate_budget.h" // P-009 (sweep-A): единый бюджет ожидания HEAVY-слота
 #include "calib_export.h"     // R7 (sweep-A): признак «калибровка есть» в файловых выводах
 #include "wf_export_plan.h"   // #FW-19 (sweep-A): экспорт n42 полной истории (host-pure)
+#include "wf_write_plan.h"    // WF_STATUS_BUF
+#include "wf_v6_plan.h"       // ASWF v6: строка/шапка/трейлер, export
 #include "wf_seg_pin.h"       // #REC-12 (sweep-A): WF_PIN_NONE для pull-пина h_segment
 #include "esp_http_server.h"
 #include "esp_heap_caps.h"
@@ -160,7 +162,7 @@ static esp_err_t h_status(httpd_req_t *req)
 {
     wf_status_t s;
     spectrogram_get_status(&s);
-    char buf[448];
+    char buf[WF_STATUS_BUF];
     int n = snprintf(buf, sizeof(buf),
         "{\"recording\":%s,\"persist\":%s,\"flash_full\":%s,\"ready\":%s,"
         "\"interval_sec\":%" PRIu32 ",\"ring_capacity\":%" PRIu32 ",\"ring_count\":%" PRIu32 ","
@@ -172,19 +174,30 @@ static esp_err_t h_status(httpd_req_t *req)
         // "что-то потерялось", должен и дальше видеть именно потери, а не штатную ротацию.
         "\"seg_count\":%" PRIu32 ",\"seg_lost\":%" PRIu32 ",\"seg_evicted\":%" PRIu32 ","
         "\"seg_dropped\":%" PRIu32 ","
-        "\"started_at\":%ld,\"elapsed_sec\":%" PRIu32 ",\"channels\":%d}",
+        "\"started_at\":%ld,\"elapsed_sec\":%" PRIu32 ","
+        "\"status_ver\":6,\"rec_session\":%" PRIu32 ",\"row_seq_next\":%" PRIu32 ",\"rows_lost\":%" PRIu32 ",\"seg_open_fail\":%" PRIu32 ","
+        "\"fin_err\":%" PRIu32 ",\"sat_rows\":%" PRIu32 ",\"sat_lost\":%" PRIu32 ",\"tail_lost\":%" PRIu32 ","
+        "\"resync_no_row\":%" PRIu32 ",\"seg_evicted_delivered\":%" PRIu32 ",\"cleared_segs\":%" PRIu32 ","
+        "\"channels\":%d}",
         s.recording ? "true" : "false", s.persist ? "true" : "false",
         s.flash_full ? "true" : "false", s.ready ? "true" : "false",
         s.interval_sec, s.ring_capacity, s.ring_count,
         s.total_rows, s.flash_rows,
         s.seg_count, s.seg_lost, s.seg_evicted,      /* #FW-57 */
         s.seg_lost,                                  /* deprecated alias */
-        (long)s.started_at, s.elapsed_sec, WF_CHANNELS);
+        (long)s.started_at, s.elapsed_sec,
+        s.rec_session, s.total_rows, s.rows_lost, s.seg_open_fail,
+        s.fin_err, s.sat_rows, s.sat_lost, s.tail_lost,
+        s.resync_no_row, s.seg_evicted_delivered, s.cleared_segs,
+        WF_CHANNELS);
+    if (n < 0 || n >= (int)sizeof(buf)) {   // ASWF v6: усечённый JSON не отдаём
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "status too long");
+        return ESP_FAIL;
+    }
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, buf, n);
     return ESP_OK;
 }
-
 static esp_err_t h_start(httpd_req_t *req)
 {
     if (!web_csrf_check(req)) return ESP_FAIL;
@@ -314,187 +327,131 @@ static esp_err_t h_window(httpd_req_t *req)
 // #INT-1: аккумулятивный CRC32 (zlib-совместимый, poly 0xEDB88320), тот же алгоритм,
 // что spectrogram.c crc32_upd (путь сегмента). Дублирован намеренно (стандарт, не
 // расходится) чтобы не тянуть spectrogram-static наружу. Старт 0xFFFFFFFF, финал ^= 0xFFFFFFFF — у вызывающего.
-static uint32_t wf_crc32_upd(uint32_t crc, const uint8_t *p, size_t n)
-{
-    for (size_t i = 0; i < n; i++) {
-        crc ^= p[i];
-        for (int j = 0; j < 8; j++)
-            crc = (crc & 1) ? (crc >> 1) ^ 0xEDB88320u : (crc >> 1);
-    }
-    return crc;
-}
-
-typedef struct {
-    httpd_req_t    *req;
-    uint8_t        *tail;        /* 26-байт буфер: dur(2)+ts(4)+lat(4)+lon(4)+dose(4)+temp(4)+crc32(4) */
-    const uint16_t *durs;
-    const float    *temps;       /* #FW-41: t1 детектора по строкам (NaN если нет -inf) */
-    uint32_t        r0;
-    uint32_t        r;
-    uint32_t        interval_sec;
-    time_t          row_start;
-} aswf_ctx_t;
-
-static bool aswf_row_emit(void *vctx, const uint16_t *row, size_t bytes)
-{
-    aswf_ctx_t *c = (aswf_ctx_t *)vctx;
-    if (httpd_resp_send_chunk(c->req, (const char *)row, (ssize_t)bytes) != ESP_OK) return false;
-
-    uint32_t local = c->r - c->r0;
-    uint32_t dur = c->durs ? (uint32_t)c->durs[local] : 0;
-    if (dur == 0) dur = c->interval_sec;
-    c->r++;
-
-    time_t ts = c->row_start;
-    c->row_start += (time_t)dur;
-
-    float dose = spectrogram_compute_dose_rate(row, dur);
-    uint32_t nan_bits = 0x7FC00000u;
-    float lat_v, lon_v, temp_v;
-    memcpy(&lat_v, &nan_bits, 4);
-    memcpy(&lon_v, &nan_bits, 4);
-    if (c->temps) temp_v = c->temps[local];       // #FW-41: t1 строки (может быть NaN)
-    else          memcpy(&temp_v, &nan_bits, 4);
-
-    uint32_t ts32 = (uint32_t)ts;
-    uint8_t *t = c->tail;
-    t[0] = dur & 0xFF;           t[1] = (dur >> 8) & 0xFF;
-    t[2] = ts32 & 0xFF;          t[3] = (ts32 >> 8) & 0xFF;
-    t[4] = (ts32 >> 16) & 0xFF;  t[5] = (ts32 >> 24) & 0xFF;
-    memcpy(t + 6,  &lat_v,  4);
-    memcpy(t + 10, &lon_v,  4);
-    memcpy(t + 14, &dose,   4);
-    memcpy(t + 18, &temp_v, 4);                    // #FW-41
-    // #INT-1: per-row CRC32 (как у сегментов) — покрывает spectrum(16384)+tail(22)=16406,
-    // тот же байт-порядок/алгоритм, что seg_finalize → единый v5 с контролем целостности.
-    uint32_t crc = 0xFFFFFFFFu;
-    crc = wf_crc32_upd(crc, (const uint8_t *)row, WF_ROW_BYTES);   // spectrum 16384
-    crc = wf_crc32_upd(crc, t, 22);                                // dur..temperature
-    crc ^= 0xFFFFFFFFu;
-    t[22] = crc & 0xFF;         t[23] = (crc >> 8) & 0xFF;
-    t[24] = (crc >> 16) & 0xFF; t[25] = (crc >> 24) & 0xFF;
-    return httpd_resp_send_chunk(c->req, (const char *)t, 26) == ESP_OK;
-}
-
-/* GET /api/waterfall/export.aswf -> ASWF v5 (кольцо PSRAM, без baseline-секции, с per-row crc32).
-   #INT-1: раньше stream-export шёл без crc (stride 16406); теперь несёт crc32 как сегменты
-   (stride 16410) → контроль целостности доступен и на выгрузке кольца. Самоописываемо (row_fields). */
+/* GET /api/waterfall/export.aswf[?rows=N] -> ASWF v6 kind=export: строки кольца PSRAM по глобальному индексу, без baseline, с трейлером. */
 static esp_err_t h_export_aswf(httpd_req_t *req)
 {
     if (!http_io_gate_enter_or_503(req)) return ESP_OK;
+
     wf_status_t s;
-    spectrogram_get_status(&s);
+    uint32_t epoch = 0;
+    spectrogram_export_snapshot(NULL, 0, NULL, 0, &s, &epoch);
     if (s.ring_count == 0) {
         http_io_gate_leave();
         httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "no waterfall data");
         return ESP_FAIL;
     }
 
-    spectrum_data_t *sp = malloc(sizeof(*sp));
-    if (sp) spectrum_get_snapshot(sp);
+    uint32_t rows = s.ring_count;
+    char q[32], qv[12];
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
+        httpd_query_key_value(q, "rows", qv, sizeof(qv)) == ESP_OK) {
+        int want = atoi(qv);
+        if (want >= 1 && (uint32_t)want < rows) rows = (uint32_t)want;
+    }
+    uint32_t g_first = s.total_rows - rows;
 
+    spectrum_data_t *sp = calloc(1, sizeof(spectrum_data_t));
+    if (sp) spectrum_get_snapshot(sp);
     uint16_t *row  = heap_caps_malloc(WF_ROW_BYTES, MALLOC_CAP_SPIRAM);
-    char     *hbuf = malloc(WF_HDR_RESERVE);
-    uint8_t  *tail = malloc(26);   // #FW-41 +temp(4); #INT-1 +crc32(4)
-    if (!row || !hbuf || !tail) {
+    char     *hbuf = malloc(ASWF6_HDR_RESERVE);
+    if (!row || !hbuf) {
         if (row)  heap_caps_free(row);
         if (hbuf) free(hbuf);
-        if (tail) free(tail);
         if (sp)   free(sp);
         http_io_gate_leave();
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom");
         return ESP_FAIL;
     }
 
-    uint32_t r0 = (s.ring_count <= s.total_rows) ? (s.total_rows - s.ring_count) : 0;
-    time_t first_ts = s.started_at + (time_t)r0 * (time_t)s.interval_sec;
-    time_t now = time(NULL);
-
-    int cap = WF_HDR_RESERVE;
-    int n = snprintf(hbuf, cap,
-        "{\"saved_rows\":%" PRIu32 ",\"saved_at\":%ld"
-        ",\"format\":\"atomspectra-waterfall\",\"version\":5"
-        ",\"channels\":%d,\"dtype\":\"uint16\",\"byte_order\":\"little\""
-        ",\"row_stride\":%d"
-        ",\"row_fields\":["
-        "{\"name\":\"spectrum\",\"dtype\":\"uint16\",\"channels\":%d,\"offset\":0},"
-        "{\"name\":\"duration\",\"dtype\":\"uint16\",\"unit\":\"sec\",\"offset\":%d},"
-        "{\"name\":\"timestamp\",\"dtype\":\"uint32\",\"unit\":\"unix_sec\",\"offset\":%d},"
-        "{\"name\":\"latitude\",\"dtype\":\"float32\",\"unit\":\"deg\",\"offset\":%d},"
-        "{\"name\":\"longitude\",\"dtype\":\"float32\",\"unit\":\"deg\",\"offset\":%d},"
-        "{\"name\":\"dose_rate\",\"dtype\":\"float32\",\"unit\":\"usv_h\",\"offset\":%d},"
-        "{\"name\":\"temperature\",\"dtype\":\"float32\",\"unit\":\"celsius\",\"offset\":%d},"
-        "{\"name\":\"crc32\",\"dtype\":\"uint32\",\"algo\":\"crc32\",\"covers\":%d,\"offset\":%d}"
-        "]"
-        ",\"compressed\":false"
-        ",\"interval_sec\":%" PRIu32 ",\"started_at\":%ld",
-        (uint32_t)s.ring_count, (long)now,
-        // #INT-1: v5 stream-export ТЕПЕРЬ с crc32 (как сегмент) → stride=WF_ROW_STRIDE=16410.
-        // Раньше 16406 без crc (#FW-41); контроль целостности теперь и на export.aswf.
-        WF_CHANNELS, WF_ROW_STRIDE,
-        WF_CHANNELS,
-        WF_ROW_BYTES,
-        WF_ROW_BYTES + WF_DUR_BYTES,
-        WF_ROW_BYTES + WF_DUR_BYTES + WF_TS_BYTES,
-        WF_ROW_BYTES + WF_DUR_BYTES + WF_TS_BYTES + 4,
-        WF_ROW_BYTES + WF_DUR_BYTES + WF_TS_BYTES + 8,
-        WF_ROW_BYTES + WF_DUR_BYTES + WF_TS_BYTES + 12,   // temperature.offset=16402
-        WF_ROW_PRECRC, WF_ROW_PRECRC,                     // crc32 covers=offset=16406
-        s.interval_sec, (long)first_ts);
-    if (n > 0 && n < cap && sp && sp->serial_number[0])
-        n += snprintf(hbuf + n, cap - n, ",\"serial\":\"%s\"", sp->serial_number);
-    if (n > 0 && n < cap && calib_export_present(sp)) {   // R7: нули/NaN = «не задана»
-        n += snprintf(hbuf + n, cap - n, ",\"calibration\":[");
-        for (int i = 0; i <= sp->calib_order && n > 0 && n < cap; i++)
-            n += snprintf(hbuf + n, cap - n, "%s%.15g", i ? "," : "", sp->calibration[i]);
-        if (n > 0 && n < cap) n += snprintf(hbuf + n, cap - n, "]");
+    aswf6_hdr_t h = {0};
+    h.is_segment   = false;
+    h.interval_sec = s.interval_sec;
+    h.rec_session  = s.rec_session;
+    wf_row_info_t info;
+    if (spectrogram_copy_ring_row_ex(g_first, epoch, (uint16_t *)row, &info) &&
+        info.ts > info.dur)
+        h.started_at = (long)(info.ts - info.dur);
+    else
+        h.started_at = 0;
+    if (sp && sp->serial_number[0])
+        h.serial = sp->serial_number;
+    if (calib_export_present(sp)) {
+        h.calibration = sp->calibration;
+        h.calib_n     = sp->calib_order + 1;
     }
-    if (n > 0 && n < cap) n += snprintf(hbuf + n, cap - n, "}");
-    if (n < 0) n = 0;
-    if (n > cap) n = cap;
-    memset(hbuf + n, ' ', cap - n);
+    uint32_t hcrc;
+    if (!aswf6_hdr_build(hbuf, &h, &hcrc)) {
+        heap_caps_free(row);
+        free(hbuf);
+        if (sp) free(sp);
+        http_io_gate_leave();
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "header");
+        return ESP_FAIL;
+    }
 
-    uint8_t magic[8] = {'A','S','W','F', 0,0,0,0};
-    uint32_t hlen = (uint32_t)WF_HDR_RESERVE;
-    memcpy(magic + 4, &hlen, 4);
-
-    char wf_name[48], wf_disp[80];                           // #FW-42: префикс
+    uint8_t magic[8] = {'A','S','W','F', 0x00, 0x10, 0x00, 0x00};
+    char wf_name[48], wf_disp[80];
     web_build_export_name(wf_name, sizeof(wf_name), "waterfall.aswf");
     snprintf(wf_disp, sizeof(wf_disp), "attachment; filename=\"%s\"", wf_name);
     httpd_resp_set_type(req, "application/octet-stream");
     httpd_resp_set_hdr(req, "Content-Disposition", wf_disp);
+    bool ok = httpd_resp_send_chunk(req, (const char *)magic, 8) == ESP_OK
+          && httpd_resp_send_chunk(req, hbuf, ASWF6_HDR_RESERVE) == ESP_OK;
 
-    httpd_resp_send_chunk(req, (const char *)magic, 8);
-    httpd_resp_send_chunk(req, hbuf, WF_HDR_RESERVE);
+    wf6_export_t     ex = {0};
+    aswf6_trailer_t  t  = {0};
+    uint8_t          tail[ASWF6_ROW_TAIL];
+    float            nanv = __builtin_nanf("");
 
-    uint16_t *durs = calloc(s.ring_count, sizeof(uint16_t));
-    if (durs) spectrogram_copy_window_durations(durs, s.ring_count);
-    float *temps = calloc(s.ring_count, sizeof(float));   // #FW-41
-    if (temps) spectrogram_copy_window_temps(temps, s.ring_count);
-    aswf_ctx_t ctx = {
-        .req          = req,
-        .tail         = tail,
-        .durs         = durs,
-        .temps        = temps,
-        .r0           = r0,
-        .r            = r0,
-        .interval_sec = s.interval_sec,
-        .row_start    = first_ts,
-    };
-    spectrogram_stream_window(row, s.ring_count, NULL, aswf_row_emit, &ctx);
-    if (durs)  free(durs);
-    if (temps) free(temps);
+    for (uint32_t g = g_first; ok && g < s.total_rows; g++) {
+        wf_row_info_t info = {0};
+        bool copied = spectrogram_copy_ring_row_ex(g, epoch, (uint16_t *)row, &info);
+        uint16_t flags = info.flags;
+        if (!wf6_export_step(&ex, copied, &flags)) continue;
 
-    httpd_resp_send_chunk(req, NULL, 0);
+        float dose = info.dose;   // то же значение, что записано в сегмент (считается один раз при захвате строки)
+        aswf6_row_t r = {0};
+        r.duration     = info.dur;
+        r.timestamp    = info.ts;
+        r.latitude     = nanv;
+        r.longitude    = nanv;
+        r.dose_rate    = dose;
+        r.temperature  = info.temp;
+        r.rec_session  = s.rec_session;
+        r.row_seq      = g;
+        r.row_flags    = flags;
+        r.sat_ch       = info.sat_ch;
+        r.sat_lost     = info.sat_lost;
+        aswf6_row_tail(tail, (const uint8_t *)row, &r);
+
+        ok = httpd_resp_send_chunk(req, (const char *)row, WF_ROW_BYTES) == ESP_OK
+          && httpd_resp_send_chunk(req, (const char *)tail, ASWF6_ROW_TAIL) == ESP_OK;
+
+        if (t.rows == 0) t.row_seq_first = g;
+        t.row_seq_last = g;
+        t.rows++;
+        if (flags & ASWF6_F_SAT) t.sat_rows++;
+        t.sat_lost_total = wf6_sat_add(t.sat_lost_total, info.sat_lost);
+    }
+
+    if (ok) {
+        t.rec_session  = s.rec_session;
+        t.hdr_crc32    = hcrc;
+        t.rows_lost_in = ex.lost_in;
+        time_t now = time(NULL);
+        t.saved_at = now >= 1700000000 ? (uint32_t)now : 0;
+        uint8_t tb[ASWF6_TRAILER];
+        aswf6_trailer_pack(tb, &t);
+        ok = httpd_resp_send_chunk(req, (const char *)tb, ASWF6_TRAILER) == ESP_OK
+          && httpd_resp_send_chunk(req, NULL, 0) == ESP_OK;
+    }
 
     heap_caps_free(row);
     free(hbuf);
-    free(tail);
     if (sp) free(sp);
     http_io_gate_leave();
-    return ESP_OK;
+    return ok ? ESP_OK : ESP_FAIL;
 }
-
 #define WF_N42_ACC 8192
 #define WF_N42_ROWBUF (WF_ROW_BYTES + 128)
 
@@ -886,13 +843,17 @@ static esp_err_t h_segments(httpd_req_t *req)
         if (reg[i].started_at) snprintf(sat_s, sizeof(sat_s), "%lld", (long long)reg[i].started_at);
         else                   snprintf(sat_s, sizeof(sat_s), "null");
 
+        const char *clean_s = reg[i].clean == 1 ? "true" : reg[i].clean == 2 ? "false" : "null";
+        char fe_s[8];
+        if (reg[i].clean) snprintf(fe_s, sizeof(fe_s), "%u", (unsigned)reg[i].fin_err);
+        else              snprintf(fe_s, sizeof(fe_s), "null");
         char line[256];
         int n = snprintf(line, sizeof(line),
                         "%s{\"name\":\"seg_%05" PRIu32 ".aswf\",\"idx\":%" PRIu32 ","
                         "\"bytes\":%ld,\"rows\":%ld,\"finalized\":%s,"
-                        "\"seg_seq\":%s,\"started_at\":%s}",
+                        "\"seg_seq\":%s,\"started_at\":%s,\"clean\":%s,\"fin_err\":%s}",
                         i ? "," : "", idx, idx, bytes, rows,
-                        finalized ? "true" : "false", seq_s, sat_s);
+                        finalized ? "true" : "false", seq_s, sat_s, clean_s, fe_s);
         /* snprintf возвращает ЖЕЛАЕМУЮ длину: без этого зажима при усечении в сеть ушло бы
            больше байт, чем есть в буфере (чтение за его границей). Сейчас максимум ~157 Б
            при предельных значениях, но буфер уменьшен с 512 до 256 — запас сократился. */

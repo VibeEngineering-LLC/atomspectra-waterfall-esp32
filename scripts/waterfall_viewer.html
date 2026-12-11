@@ -39,7 +39,7 @@
     <label>хост <input id="host" type="text" value="" style="width:210px"></label>
     <button id="wait" title="авто-опрос платы: подхватывает завершённые сегменты по мере готовности">Ждать сегменты</button>
     <button id="collect">Собрать сегменты</button>
-    <label title="после успешной сборки послать плате ack-delete → освобождает Flash"><input id="wipe" type="checkbox"> стереть на плате</label>
+    <label title="после «Скачать .aswf» и вашего подтверждения послать плате ack-delete → освобождает Flash"><input id="wipe" type="checkbox"> стереть на плате</label>
     <span class="sep"></span>
     <button id="recStart" title="POST /api/waterfall/start — плата начинает копить сегменты">▶ Старт записи</button>
     <button id="recStop" title="POST /api/waterfall/stop — финализирует текущий сегмент">⏸ Стоп</button>
@@ -546,19 +546,21 @@ async function ingestNewFinalized(base){
     }
     if(!COMBINED.calib && p.calib) COMBINED.calib=p.calib;
     for(const r of p.rows){ COMBINED.rows.push(r.counts); COMBINED.durs.push(r.dur); COMBINED.temps.push(r.temp); }
+    (COMBINED.segs=COMBINED.segs||[]).push({name:s.name, bytes:new Uint8Array(buf)});
     seen.add(s.name);
-    if($("wipe").checked) pendingDelete.push(s.name);
+    pendingDelete.push(s.name);             // стирает только downloadCollected() после сохранения
     added++;
   }
   return added;
 }
 
 // послать ack-delete для проглоченных сегментов → плата освобождает Flash
-async function wipeSeen(base){
+async function wipeSeen(base, only){
   if(!pendingDelete.length) return;
   if(!csrfTok){ try{ csrfTok=(await jget(base+"/api/csrf-token")).token||""; }catch(e){ return; } }
   for(let i=pendingDelete.length-1;i>=0;i--){
     const name=pendingDelete[i];
+    if(!only||!only.has(name)) continue;    // не сохранённое на диск не стираем
     try{
       const r=await fetch(base+"/api/waterfall/segment/delete?name="+encodeURIComponent(name),
                           {method:"POST",headers:{"X-CSRF-Token":csrfTok}});
@@ -578,9 +580,8 @@ async function collectFromBoard(){
     if(!added){ cstat("нет завершённых сегментов (Старт→накопление→Стоп)",true); return; }
     applyCombined();
     $("meta").textContent=metaLine();
-    if($("wipe").checked){ cstat("сборка ок, стираю на плате…"); await wipeSeen(base); }
     cstat(`готово: собрано ${COMBINED.rows.length} строк из ${seen.size} сегм.`+
-          ($("wipe").checked?`, стёрто ${wipedCount}`:""));
+          ($("wipe").checked?" — на плате сотрётся после «Скачать .aswf»":""));
   }catch(e){
     cstat("ошибка: "+e.message+corsHint(),true);
   }finally{
@@ -593,7 +594,7 @@ async function waitTick(){
   const base=boardBase();
   try{
     const added=await ingestNewFinalized(base);
-    if(added){ applyCombined(); $("meta").textContent=metaLine(); if($("wipe").checked) await wipeSeen(base); }
+    if(added){ applyCombined(); $("meta").textContent=metaLine(); }
     const n=COMBINED?COMBINED.rows.length:0;
     cstat(`жду сегменты… собрано ${seen.size} сегм. / ${n} строк`+
           (added?` (+${added} нов.)`:"")+($("wipe").checked?`, стёрто ${wipedCount}`:""));
@@ -619,48 +620,280 @@ async function recCmd(path){
   }catch(e){ cstat(path+": "+e.message+corsHint(),true); }
 }
 
-function buildAswfBlob(){
-  if(!COMBINED) return null;
-  const {channels,interval_sec,started_at,serial,calib,rows,durs}=COMBINED;
-  // #VIEW-9: качаем в v2 — после counts каждой строки uint16 фактической
-  // длительности (сек), иначе информация о недоэкспонированных строках
-  // ролловера теряется и полосы неустранимы при повторном открытии файла.
-  const rowBytes=channels*2, stride=rowBytes+2;
-  const hdrObj={version:2,channels,interval_sec,started_at,saved_rows:rows.length,
-    row_stride:stride,row_time:{dtype:"uint16",unit:"sec",offset:rowBytes}};
-  if(serial) hdrObj.serial=serial;
-  if(calib)  hdrObj.calibration=calib;
-  let hdrStr=JSON.stringify(hdrObj);
-  if(new TextEncoder().encode(hdrStr).length%2) hdrStr+=" "; // чётный оффсет payload — Uint16Array требует выравнивания
-  const hdrBytes=new TextEncoder().encode(hdrStr);
-  const total=8+hdrBytes.length+rows.length*stride;
-  const out=new Uint8Array(total), dv=new DataView(out.buffer);
-  out[0]=0x41;out[1]=0x53;out[2]=0x57;out[3]=0x46;      // ASWF
-  dv.setUint32(4,hdrBytes.length,true);
-  out.set(hdrBytes,8);
-  let off=8+hdrBytes.length;
-  for(let i=0;i<rows.length;i++){
-    const counts=rows[i];
-    const u16=new Uint16Array(out.buffer,off,channels);
-    for(let k=0;k<channels;k++){ const v=counts[k]; u16[k]=v>65535?65535:v; }
-    const d=durs&&durs[i]!==undefined&&durs[i]!==null?durs[i]:interval_sec;
-    dv.setUint16(off+rowBytes,d,true);
-    off+=stride;
+// ---- файл из сегментов платы: строки байт в байт, шапка kind="stitched" ----
+function crc32Bytes(u8) {
+  // ленивая таблица
+  if (!crc32Bytes._t) {
+    var t = new Uint32Array(256);
+    for (var i = 0; i < 256; i++) {
+      var c = i;
+      for (var k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+      t[i] = c;
+    }
+    crc32Bytes._t = t;
   }
-  return new Blob([out],{type:"application/octet-stream"});
+  var t = crc32Bytes._t;
+  var crc = 0xFFFFFFFF;
+  for (var i = 0; i < u8.length; i++) crc = t[(crc ^ u8[i]) & 0xFF] ^ (crc >>> 8);
+  return (crc ^ 0xFFFFFFFF) >>> 0;
 }
 
+function segLayout(u8) {
+  var dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  var hlen = dv.getUint32(4, true);
+  var jb = u8.subarray(8, 8 + hlen);
+  var hdr = JSON.parse(new TextDecoder("utf-8").decode(jb).trim());
+  var channels = hdr.channels | 0;
+  var bl = 0;
+  if (hdr.baseline && typeof hdr.baseline === "object") {
+    var bc = (hdr.baseline.channels | 0) || (hdr.baseline.count | 0);
+    bl = bc * (hdr.baseline.dtype === "uint16" ? 2 : 4);
+  }
+  var P = 8 + hlen + bl;
+  var rb = channels * 2;
+  var s = hdr.row_stride | 0;
+  var stride = (s >= rb && s <= rb + 64) ? s : rb;
+  var avail = u8.length - P;
+  var rows = (avail < 0 || stride === 0) ? 0 : Math.floor(avail / stride);
+  var rem = (u8.length - P) - rows * stride;
+  var trailer = null;
+  if (rem === 64) {
+    var tr = u8.subarray(u8.length - 64);
+    if (tr[0] === 0x41 && tr[1] === 0x53 && tr[2] === 0x57 && tr[3] === 0x54) {
+      var td = new DataView(tr.buffer, tr.byteOffset, 64);
+      if (crc32Bytes(tr.subarray(0, 60)) === td.getUint32(60, true)) trailer = tr;
+    }
+  }
+  var isV6 = Array.isArray(hdr.row_fields) && hdr.row_fields.some(function(f) { return f.name === "row_seq"; });
+  return { hdr: hdr, hlen: hlen, P: P, stride: stride, rows: rows, trailer: trailer, isV6: isV6 };
+}
+
+function hdrCrcOk(u8, hlen) {
+  var jb = u8.subarray(8, 8 + hlen);
+  // последняя вставка ,"hdr_crc32": 
+  var nd = [0x2C, 0x22, 0x68, 0x64, 0x72, 0x5F, 0x63, 0x72, 0x63, 0x33, 0x32, 0x22, 0x3A];
+  var pos = -1;
+  for (var i = 0; i + nd.length <= jb.length; i++) {
+    var ok = true;
+    for (var j = 0; j < nd.length; j++) { if (jb[i + j] !== nd[j]) { ok = false; break; } }
+    if (ok) pos = i;
+  }
+  if (pos === -1) return null;
+  var hdr = JSON.parse(new TextDecoder("utf-8").decode(jb).trim());
+  return crc32Bytes(u8.subarray(0, 8 + pos)) === (hdr.hdr_crc32 >>> 0);
+}
+
+function stitchSegments(segs) {
+  var enc = new TextEncoder();
+  // layout каждого сегмента
+  var items = segs.map(function(s) { return { name: s.name, bytes: s.bytes, L: segLayout(s.bytes) }; });
+
+  // группировка по channels/stride/calibration
+  var groups = [];
+  for (var i = 0; i < items.length; i++) {
+    var it = items[i];
+    var ch = it.L.hdr.channels | 0;
+    var st = it.L.stride;
+    var cal = JSON.stringify(it.L.hdr.calibration || null);
+    var last = groups[groups.length - 1];
+    if (last && last.ch === ch && last.st === st && last.cal === cal) {
+      last.items.push(it);
+    } else {
+      groups.push({ items: [it], ch: ch, st: st, cal: cal });
+    }
+  }
+
+  var delKeys = ["kind","rec_session","row_seq_first","prev_rec_session","prev_seg_seq","prev_fin_err","gap_causes","rows_lost_before","prev_session_rows_lost","cleared_seq_min","cleared_seq_max","seg_seq","total_at_open","baseline_crc32","hdr_crc32"];
+  var results = [];
+
+  for (var g = 0; g < groups.length; g++) {
+    var gr = groups[g].items;
+    var first = gr[0];
+    var FL = first.L;
+
+    // копия заголовка с сохранением порядка ключей
+    var hdr = {};
+    for (var k in FL.hdr) { if (FL.hdr.hasOwnProperty(k)) hdr[k] = FL.hdr[k]; }
+    for (var d = 0; d < delKeys.length; d++) delete hdr[delKeys[d]];
+    hdr.kind = "stitched";
+    if ("saved_rows" in hdr) hdr.saved_rows = 0;
+
+    // вычисляем H и текст
+    var H = FL.hlen;
+    var finalText;
+    if (FL.isV6) {
+      var body = JSON.stringify(hdr).slice(0, -1);
+      // placeholder для выбора H
+      var ph = enc.encode(body + ',"hdr_crc32":' + 4294967295 + '}');
+      if (ph.length > H) H = Math.ceil(ph.length / 2) * 2;
+      // реальный CRC
+      var pfx = new Uint8Array(8);
+      pfx[0] = 0x41; pfx[1] = 0x53; pfx[2] = 0x57; pfx[3] = 0x46;
+      new DataView(pfx.buffer).setUint32(4, H, true);
+      var bBy = enc.encode(body);
+      var cin = new Uint8Array(8 + bBy.length);
+      cin.set(pfx, 0); cin.set(bBy, 8);
+      finalText = body + ',"hdr_crc32":' + crc32Bytes(cin) + '}';
+    } else {
+      finalText = JSON.stringify(hdr);
+      var tb = enc.encode(finalText);
+      if (tb.length > H) H = Math.ceil(tb.length / 2) * 2;
+    }
+
+    // padding до H
+    var fBy = enc.encode(finalText);
+    var padded = new Uint8Array(H);
+    padded.set(fBy);
+    for (var pi = fBy.length; pi < H; pi++) padded[pi] = 0x20;
+
+    // baseline первого сегмента
+    var bl = first.bytes.subarray(8 + FL.hlen, FL.P);
+
+    // строки всех сегментов группы
+    var chunks = [];
+    var totalRows = 0;
+    for (var si = 0; si < gr.length; si++) {
+      totalRows += gr[si].L.rows;
+      chunks.push(gr[si].bytes.subarray(gr[si].L.P, gr[si].L.P + gr[si].L.rows * gr[si].L.stride));
+    }
+
+    // сборка файла
+    var sz = 8 + H + bl.length;
+    for (var rc = 0; rc < chunks.length; rc++) sz += chunks[rc].length;
+    var data = new Uint8Array(sz);
+    var off = 0;
+    data[0] = 0x41; data[1] = 0x53; data[2] = 0x57; data[3] = 0x46;
+    new DataView(data.buffer, data.byteOffset, sz).setUint32(4, H, true);
+    off = 8;
+    data.set(padded, off); off += H;
+    if (bl.length) { data.set(bl, off); off += bl.length; }
+    for (var rc2 = 0; rc2 < chunks.length; rc2++) { data.set(chunks[rc2], off); off += chunks[rc2].length; }
+
+    // sidecar
+    var seen = {};
+    var prevBL = null;
+    var fRowIdx = 0;
+    var lines = [];
+    for (var si2 = 0; si2 < gr.length; si2++) {
+      var it2 = gr[si2];
+      var oh = it2.L.hdr;
+      var rs = oh.rec_session ?? null;
+      var bas2 = it2.bytes.subarray(8 + it2.L.hlen, it2.L.P);
+      var tr = it2.L.trailer;
+      var trHex = null;
+      if (tr) {
+        var hx = "";
+        for (var ti = 0; ti < tr.length; ti++) hx += tr[ti].toString(16).padStart(2, "0");
+        trHex = hx;
+      }
+
+      // baseline_b64 по условию
+      var inc64 = false;
+      if (bas2.length > 0) {
+        if (rs !== null) {
+          if (!seen[rs]) { inc64 = true; seen[rs] = 1; }
+        } else {
+          var bs = "";
+          for (var ci = 0; ci < bas2.length; ci += 8192)
+            bs += String.fromCharCode.apply(null, bas2.subarray(ci, Math.min(ci + 8192, bas2.length)));
+          if (bs !== prevBL) inc64 = true;
+          prevBL = bs;
+        }
+      }
+
+      var o = {
+        seg_seq: oh.seg_seq ?? null,
+        name: it2.name,
+        rec_session: rs,
+        file_row_index: fRowIdx,
+        rows: it2.L.rows,
+        hdr: oh,
+        hdr_crc_ok: hdrCrcOk(it2.bytes, it2.L.hlen),
+        trailer: trHex,
+        confirmed: tr !== null,
+        sha256: null,
+        baseline_crc32: oh.baseline_crc32 ?? null
+      };
+      if (inc64) {
+        var binS = "";
+        for (var bi = 0; bi < bas2.length; bi += 8192)
+          binS += String.fromCharCode.apply(null, bas2.subarray(bi, Math.min(bi + 8192, bas2.length)));
+        o.baseline_b64 = btoa(binS);
+      }
+
+      lines.push(JSON.stringify(o));
+      fRowIdx += it2.L.rows;
+    }
+    var sidecar = "";
+    for (var sl = 0; sl < lines.length; sl++) sidecar += lines[sl] + "\n";
+
+    results.push({ rows: totalRows, data: data, sidecar: sidecar });
+  }
+  return results;
+}
+// Сохраняет массив байтов в файл через временный <a>
+function saveBlob(data, fname) {
+  var a = document.createElement("a");
+  var url = URL.createObjectURL(new Blob([data], { type: "application/octet-stream" }));
+  a.href = url;
+  a.download = fname;
+  a.click();
+  // освобождаем объект через 60 секунд
+  setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+}
+
+// Собирает сегменты, сохраняет файлы, и (по желанию) стирает с платы
+async function downloadCollected() {
+  // 1. Нет данных — просто выходим
+  if (!COMBINED || !COMBINED.segs || COMBINED.segs.length === 0) return;
+
+  // 2. Берём снимок сегментов на данный момент
+  var segs = COMBINED.segs.slice();
+
+  // 3. Сшивка; при ошибке ничего не стираем
+  var files;
+  try {
+    files = stitchSegments(segs);
+  } catch (e) {
+    cstat("сборка файла: " + e.message, true);
+    return;
+  }
+
+  // 4. Сохраняем каждый файл (имя с индексом только при >1 файла)
+  for (var i = 0; i < files.length; i++) {
+    var base = "waterfall_collected" + (files.length > 1 ? "_" + (i + 1) : "");
+    saveBlob(files[i].data, base + ".aswf");
+    saveBlob(files[i].sidecar, base + ".segments.jsonl");
+  }
+
+  // 5. Если галочка «стереть» не поставлена — останавливаемся
+  if (!$("wipe").checked) return;
+
+  // 6. Собираем множество имён, которые реально попали в файл, и пересекаем с pendingDelete
+  var saved = new Set();
+  for (var j = 0; j < segs.length; j++) saved.add(segs[j].name);
+  var todo = pendingDelete.filter(function (n) { return saved.has(n); });
+  if (todo.length === 0) return;
+
+  // 7. Подтверждение оператора: файлы точно сохранены?
+  var ok = window.confirm(
+    "Файлы сохранены на диск? Проверьте папку «Загрузки».\n" +
+    "ОК = стереть на плате " + todo.length + " сегментов, которые вошли в эти файлы."
+  );
+  if (!ok) {
+    cstat("на плате ничего не стёрто");
+    return;
+  }
+
+  // 8. Стираем на плате и показываем итог
+  await wipeSeen(boardBase(), saved);
+  cstat("стёрто на плате: " + wipedCount);
+}
 $("collect").onclick=collectFromBoard;
 $("wait").onclick=toggleWait;
 $("recStart").onclick=()=>recCmd("start");
 $("recStop").onclick=()=>recCmd("stop");
-$("dl").onclick=()=>{
-  const b=buildAswfBlob(); if(!b) return;
-  const a=document.createElement("a");
-  a.href=URL.createObjectURL(b);
-  a.download="waterfall_collected.aswf";
-  a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),4000);
-};
+$("dl").onclick=downloadCollected;
 // префилл хоста + подсказка про CORS для file://
 if(servedOverHttp){ $("host").value=location.origin; $("host").readOnly=true; }
 else{ $("host").value="http://atomspectra.local"; }

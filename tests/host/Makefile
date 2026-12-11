@@ -68,11 +68,20 @@ SRCS = test_shproto.c test_roundtrip.c ../../components/shproto/shproto.c \
        test_autosave_mark_retry.c \
        test_meta_w_parse.c
 
-test: $(SRCS) test_util.h socket_budget_check.sh ../../main/socket_budget.h test_import_body_plan test_import_tmp_plan test_n42_time_plan test_spectrum_gz_plan test_glue_cache test_glue_monitor test_glue_cache_oom test_glue_meta_w test_glue_fold test_epoch_atomic test_glue_epoch test_spectrum_gz_async_plan test_spectrum_gz_job test_glue_gz_async test_mdns_txt_plan test_tcp_reset test_cmdlog
+test_wf_write_plan: test_wf_write_plan.c ../../main/wf_write_plan.h
+	$(CC) $(CFLAGS) -o test_wf_write_plan test_wf_write_plan.c
+
+test_aswf_v6: test_aswf_v6.c ../../main/aswf_v6.h ../../main/aswf_v6_hdr.h ../../main/wf_v6_plan.h
+	$(CC) $(CFLAGS) -o test_aswf_v6 test_aswf_v6.c
+
+test: $(SRCS) test_util.h socket_budget_check.sh ../../main/socket_budget.h test_import_body_plan test_import_tmp_plan test_n42_time_plan test_spectrum_gz_plan test_glue_cache test_glue_monitor test_glue_cache_oom test_glue_meta_w test_glue_fold test_epoch_atomic test_glue_epoch test_spectrum_gz_async_plan test_spectrum_gz_job test_glue_gz_async test_mdns_txt_plan test_tcp_reset test_cmdlog test_wf_write_plan test_aswf_v6 test_glue_v6fw
 	$(CC) $(CFLAGS) -o test_runner $(SRCS) -lm
 	./test_runner
 	bash ./socket_budget_check.sh
 	bash ./ota_install_task_check.sh
+	./test_wf_write_plan
+	./test_aswf_v6
+	./test_glue_v6fw
 	./test_import_body_plan
 	./test_import_tmp_plan
 	./test_n42_time_plan
@@ -95,6 +104,16 @@ test: $(SRCS) test_util.h socket_budget_check.sh ../../main/socket_budget.h test
 test-keepgoing: $(SRCS) test_util.h socket_budget_check.sh ../../main/socket_budget.h test_import_body_plan test_import_tmp_plan test_n42_time_plan test_glue_cache test_glue_monitor test_glue_cache_oom test_glue_meta_w test_glue_fold test_epoch_atomic test_glue_epoch test_spectrum_gz_async_plan test_spectrum_gz_job test_glue_gz_async test_mdns_txt_plan test_tcp_reset test_cmdlog
 	$(CC) $(CFLAGS) -o test_runner $(SRCS) -lm
 	@rc=0; for t in ./test_runner "bash ./socket_budget_check.sh" ./test_import_body_plan ./test_import_tmp_plan ./test_n42_time_plan ./test_glue_cache ./test_glue_monitor ./test_glue_cache_oom ./test_glue_meta_w ./test_glue_fold ./test_epoch_atomic ./test_glue_epoch ./test_spectrum_gz_async_plan ./test_spectrum_gz_job ./test_glue_gz_async ./test_mdns_txt_plan ./test_tcp_reset ./test_cmdlog; do $$t || rc=1; done; exit $$rc
+
+# aswf-v6 diff-review: настоящие seg_write_row/spectrogram_start/export_snapshot/h_export_aswf (дословно из main/*.c через glue_fw/extract_fn.py) с заглушками IDF
+glue_fw/gen/fn_spectrogram.inc: ../../main/spectrogram.c glue_fw/extract_fn.py
+	@mkdir -p glue_fw/gen
+	python3 glue_fw/extract_fn.py ../../main/spectrogram.c seg_write_row spectrogram_start spectrogram_export_snapshot spectrogram_compute_dose_rate > $@
+glue_fw/gen/fn_export.inc: ../../main/web_waterfall.c glue_fw/extract_fn.py
+	@mkdir -p glue_fw/gen
+	python3 glue_fw/extract_fn.py ../../main/web_waterfall.c h_export_aswf > $@
+test_glue_v6fw: test_glue_v6fw.c glue_fw/gen/fn_spectrogram.inc glue_fw/gen/fn_export.inc ../../main/wf_v6_fw.inc ../../main/wf_v6_plan.h
+	$(CC) -std=gnu11 -Wall -Wextra -O2 -Iglue -I. -I../../main -Iglue_fw -o test_glue_v6fw test_glue_v6fw.c -lm
 
 # release-gate 1.2.36 pass1 С-2: тесты СКЛЕЙКИ - сам main/*.c (не копия) с заглушками IDF/FreeRTOS из glue/ (учёт блоков glue_alloc).
 GLUE_DEPS = glue/glue_stubs.c glue/*.h glue/freertos/*.h
@@ -185,7 +204,7 @@ tsan: test_seq_stress.c ../../main/seq_copy.h
 	TSAN_OPTIONS="halt_on_error=0 exitcode=0" ./test_seq_stress_tsan
 
 clean:
-	rm -f test_runner test_runner_asan bench_json_fmt test_import_body_plan test_import_tmp_plan test_n42_time_plan test_spectrum_gz_plan test_seq_stress test_seq_stress_tsan test_glue_cache test_glue_monitor test_glue_cache_oom test_glue_meta_w test_glue_fold test_epoch_atomic test_glue_epoch test_spectrum_gz_async_plan test_spectrum_gz_job test_glue_gz_async test_mdns_txt_plan test_tcp_reset test_cmdlog
+	rm -f test_runner test_runner_asan bench_json_fmt test_import_body_plan test_import_tmp_plan test_n42_time_plan test_spectrum_gz_plan test_seq_stress test_seq_stress_tsan test_glue_cache test_glue_monitor test_glue_cache_oom test_glue_meta_w test_glue_fold test_epoch_atomic test_glue_epoch test_spectrum_gz_async_plan test_spectrum_gz_job test_glue_gz_async test_mdns_txt_plan test_tcp_reset test_cmdlog test_wf_write_plan test_aswf_v6 test_glue_v6fw
 
 # UI-P1: замер до/после старого(vsnprintf-loop)/нового(json_append_uint32_csv)
 # форматтера бинов — числа для отчёта, не гейт ALL PASSED.

@@ -68,7 +68,7 @@
 #define WF_CRC_BYTES          4                              // #DATA-1a: uint32 LE CRC32 строки (16406 Б до него)
 #define WF_ROW_PRECRC         (WF_ROW_BYTES + WF_DUR_BYTES + WF_TS_BYTES + WF_GPS_BYTES + WF_DOSE_BYTES + WF_TEMP_BYTES)
                                                              // = 16406, байты до CRC (= stride stream-экспорта без crc)
-#define WF_ROW_STRIDE         (WF_ROW_PRECRC + WF_CRC_BYTES) // = 16410, запись строки v5 (segment с crc)
+#define WF_ROW_STRIDE         16426   // ASWF v6: + rec_session, row_seq, row_flags, sat_ch, sat_lost (aswf_v6.h)
 #define WF_BASELINE_BYTES     (WF_CHANNELS * 4)             // = 32768, baseline секция (uint32 LE)
 
 typedef struct {
@@ -108,7 +108,15 @@ typedef struct {
     // устойчив к невалидному started_at, ребуту (restore заводит заново) и F5
     // (клиент берёт готовое число с платы, не считает сам). 0 когда не пишем.
     uint32_t elapsed_sec;
+    // ASWF v6 (/status): счётчики целостности; все, кроме rec_session, в RAM, Clear обнуляет
+    uint32_t rec_session, rows_lost, seg_open_fail, fin_err, sat_rows, sat_lost,
+             tail_lost, resync_no_row, seg_evicted_delivered, cleared_segs;
 } wf_status_t;
+
+// ASWF v6: поля строки кольца для export (кроме самого спектра).
+typedef struct {
+    uint16_t dur; float temp; uint32_t ts; uint16_t flags; uint16_t sat_ch; uint32_t sat_lost; float dose;
+} wf_row_info_t;
 
 // Колбэк рассылки новой строки (web_server регистрирует для WS-броадкаста).
 typedef void (*wf_row_cb_t)(const uint16_t *row, size_t bytes, uint32_t total_index);
@@ -258,6 +266,8 @@ typedef struct {
     uint32_t g1;
     bool     finalized;
     bool     valid;
+    uint8_t  clean;      // ASWF v6: WF6_CLEAN_* (0 null, 1 true, 2 false)
+    uint8_t  fin_err;    // маска ошибок финализации (имеет смысл при clean != null)
 } wf_seg_reg_t;
 int spectrogram_seg_registry_snapshot(wf_seg_reg_t *out, int cap);
 
@@ -269,6 +279,7 @@ int  spectrogram_export_snapshot(wf_seg_reg_t *reg, int reg_cap, uint16_t *durs,
 // Копия строки кольца с глобальным индексом g (WF_ROW_BYTES). false — строка уже
 // вытеснена из RAM или кольцо сброшено (start/clear сменили эпоху).
 bool spectrogram_copy_ring_row(uint32_t g, uint32_t epoch, uint16_t *dst);
+bool spectrogram_copy_ring_row_ex(uint32_t g, uint32_t epoch, uint16_t *dst, wf_row_info_t *info);
 // #REC-12 (sweep-A): пин сегмента на время чтения HTTP-слоем (GET /segment, экспорт).
 // false — сегмент прямо сейчас удаляется (или слот чтения занят).
 bool spectrogram_seg_pin_read(uint32_t idx);

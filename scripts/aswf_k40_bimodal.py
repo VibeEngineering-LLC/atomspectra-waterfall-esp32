@@ -25,7 +25,8 @@ def load_aswf(path):
     hdr = json.loads(buf[8:8 + hlen].decode("utf-8"))
     ch = hdr["channels"]
     stride = hdr.get("row_stride", ch * 2)
-    payload = buf[8 + hlen:]
+    bl = hdr.get("baseline") or {}
+    payload = buf[8 + hlen + (bl.get("channels") or bl.get("count") or 0) * 4:]
     n = len(payload) // stride
     rows = [struct.unpack_from(f"<{ch}H", payload, i * stride) for i in range(n)]
     return hdr, rows

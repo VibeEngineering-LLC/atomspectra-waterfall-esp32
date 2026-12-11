@@ -280,7 +280,7 @@ void calib_export_sites_suite(void) {
 
     /* Проверка функций в spectrogram.c */
     check_fn("../../main/spectrogram.c", "seg_header_build");
-    check_fn("../../main/spectrogram.c", "seg_open_new");
+    check_fn("../../main/spectrogram.c", "seg_op_header");
 
     /* Самодиагностика сканера */
     static const char *T = 

@@ -1,4 +1,5 @@
 build/
+tests/host/glue_fw/gen/
 managed_components/
 sdkconfig
 sdkconfig.old

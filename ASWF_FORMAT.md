@@ -17,8 +17,136 @@
 | **v2** | +2 байта uint16 LE длительности в конце каждой строки. `row_stride=16386`, `row_time` в заголовке. |
 | **v3** | Self-describing `row_fields`. Поля метки времени, GPS, мощности дозы. Секция baseline. Флаг сжатия. `row_stride=16402`. |
 | **v4** | +per-row `crc32` (контроль целостности строки, `covers=16402`). `row_stride=16406`. В заголовок добавлены `seg_seq` и `total_at_open` (детект пропуска сегментов и reconciliation). |
-| **v5** | +`temperature` (float32, °C детектора) перед `crc32` → `crc32.offset/covers` сдвинулись на `16406`. `row_stride=16410`. **Текущий формат прошивки** (`firmware-v1.0.11`, #FW-41). |
+| **v5** | +`temperature` (float32, °C детектора) перед `crc32` → `crc32.offset/covers` сдвинулись на `16406`. `row_stride=16410` (`firmware-v1.0.11`, #FW-41). |
 | — | `firmware-v1.2.15` (#FW-62, geometry unchanged): в заголовок добавлены `temp_at_open` и `calib_changed` — не новая версия формата, `row_stride` не менялся, только два необязательных поля JSON-шапки. |
+| **v6** | +`rec_session`, `row_seq`, `row_flags`, `sat_ch`, `sat_lost` → `row_stride=16426`, `crc32` покрывает 16422 Б. Контрольные суммы шапки и baseline. Трейлер 64 Б в конце файла. `timestamp` — конец интервала. См. раздел «ASWF v6». |
+
+---
+
+## ASWF v6
+
+Разделы после этого описывают v1–v5; всё, что отличается в v6, — здесь. Все числа little-endian.
+
+### Структура файла
+
+```
+"ASWF" | hlen u32 (4096) | JSON-шапка | baseline 32768 Б (только segment/stitched) | строки по 16426 Б | трейлер 64 Б
+```
+
+`P = 8 + hlen + B` (B = 32768 или 0). `R = (size − P) // 16426`, остаток `rem = (size − P) % 16426`.
+Трейлер есть у финализированного сегмента и у export. Старые читатели отбрасывают его как неполную строку.
+
+### Строка (stride 16426)
+
+| Поле | Тип | Смещение | Смысл |
+|---|---|---|---|
+| spectrum | uint16[8192] | 0 | отсчёты за интервал, срез на 65535 |
+| duration | uint16 | 16384 | длительность по времени прибора, с |
+| timestamp | uint32 | 16386 | unix-время **конца** интервала; 0 при бите 6 |
+| latitude, longitude | float32 | 16390, 16394 | NaN — нет данных |
+| dose_rate | float32 | 16398 | мкЗв/ч, NaN — нет |
+| temperature | float32 | 16402 | °C детектора, NaN — нет |
+| rec_session | uint32 | 16406 | сессия записи (новая при Start, Clear, восстановлении после перезагрузки) |
+| row_seq | uint32 | 16410 | номер строки в сессии с 0 |
+| row_flags | uint16 | 16414 | биты ниже |
+| sat_ch | uint16 | 16416 | число каналов, где прирост превысил 65535 |
+| sat_lost | uint32 | 16418 | сумма срезанного (с насыщением) |
+| crc32 | uint32 | 16422 | zlib CRC32 байтов `[0, 16422)` строки |
+
+| Бит `row_flags` | Имя | Смысл |
+|---|---|---|
+| 0 | SAT | `sat_ch > 0` |
+| 1 | ZERO_AFTER_RESET | резерв: нулевую строку после Сброса плата не пишет |
+| 2 | RESYNC_BEFORE | перед строкой пересинхронизация опоры без строки: отсчёты потеряны |
+| 3 | DEV_TIME_BACK | время прибора откатилось, `duration = 0` |
+| 4 | GAP_BEFORE | перед строкой разрыв `row_seq`; причина — биты 8–13 |
+| 5 | SESSION_FIRST | первая строка сессии, записанная на Flash (в export не ставится) |
+| 6 | CLOCK_UNSYNCED | часы платы не синхронизированы, `timestamp = 0` |
+| 7 | REBOOT_BEFORE | сессию начало восстановление после перезагрузки (вместе с битом 5) |
+| 8 | GAP_RING | переполнение кольца ОЗУ |
+| 9 | GAP_OPEN_FAIL | сегмент не открылся |
+| 10 | GAP_WRITE_FAIL | сбой записи строки |
+| 11 | GAP_PERSIST | запись на Flash выключалась |
+| 12 | GAP_TAIL_LOST | потерян хвост перед Сбросом прибора |
+| 13 | GAP_SHUTDOWN | недописанные строки при штатной перезагрузке (в `gap_causes` шапки) |
+| 15 | DEVICE_RESET | прибор обнулил накопление: строка считается от нуля |
+
+Содержимое строки для сравнения дублей — байты `[0, 16414)` и `[16416, 16422)` (без `row_flags` и `crc32`).
+
+### Шапка
+
+Ключи v5 без изменений (`version` = 6; `total_at_open` только у сегмента; `saved_rows` и `saved_at` всегда 0).
+`row_fields` — 13 дескрипторов, у `timestamp` есть `"meaning":"row_end"`. `version` и `row_stride` лежат в первых 319 Б JSON.
+Новые ключи — в конце JSON в этом порядке:
+
+| Ключ | У кого | Значение |
+|---|---|---|
+| kind | все | `"segment"`, `"export"`, `"stitched"` (пишет приёмник) |
+| rec_session | segment, export | = полю каждой строки |
+| row_seq_first | segment | `row_seq` первой строки |
+| prev_rec_session | первый сегмент сессии | сессия предыдущего сегмента |
+| prev_seg_seq | segment | последний закоммиченный сегмент |
+| prev_fin_err | segment | маска итога финализации `prev_seg_seq`: 0 fflush, 1 fsync, 2 fclose, 3 размер, 4 запись строки, 5 fsync строки, 6 не финализирован. Нет ключа — неизвестно |
+| gap_causes | segment | биты 8–13 как в `row_flags`; бит 14 — был Clear |
+| rows_lost_before | segment | потерянные строки сессии с последней записанной |
+| prev_session_rows_lost | первый сегмент сессии | строки прошлой сессии, не дописанные при Start или штатной перезагрузке; только если её последний сегмент финализирован успешно |
+| cleared_seq_min, cleared_seq_max | при бите 14 | диапазон `seg_seq`, стёртых Clear |
+| sat_policy | все | `"clip"` |
+| baseline_crc32 | segment | CRC32 байтов `[8+hlen, P)` |
+| hdr_crc32 | все | **последний ключ**; CRC32 байтов файла `[0, 8 + pos)`, где `pos` — позиция `,"hdr_crc32":` в JSON |
+
+`hdr_crc32` проверяется при наличии ключа независимо от `version` и обязателен, если в `row_fields` есть `row_seq`.
+
+Шапка `kind="stitched"`: без `rec_session`, `row_seq_first`, `prev_*`, `gap_causes`, `rows_lost_before`, `cleared_seq_*`, `seg_seq`, `total_at_open`, `baseline_crc32`; `hdr_crc32` пересчитан; baseline — первого сегмента.
+
+### Трейлер (64 Б)
+
+| Смещение | Поле | Смысл |
+|---|---|---|
+| 0 | magic | `"ASWT"` |
+| 4, 6 | trailer_ver u16, trailer_len u16 | 1, 64 |
+| 8 | rows | число строк |
+| 12, 16 | row_seq_first, row_seq_last | |
+| 20 | seg_seq | у export 0 |
+| 24 | rec_session | |
+| 28 | hdr_crc32 | = шапке |
+| 36, 40 | sat_rows, sat_lost_total | |
+| 44 | rows_lost_in | export: строки, вытесненные из кольца во время выдачи; segment: 0 |
+| 48 | seg_flags | бит 0 — сегмент закрыт из-за смены интервала или калибровки |
+| 52 | saved_at | unix-время или 0 |
+| 60 | trailer_crc32 | CRC32 байтов 0..59 |
+
+Байты 32–35 и 56–59 — резерв, 0. Все поля — uint32, кроме отмеченных.
+
+### Правила читателя
+
+1. Проверить `"ASWF"`, разобрать первый полный JSON-объект, проверить `hdr_crc32`; у сегмента — `baseline_crc32`.
+2. Трейлер верен, если одновременно: `rem == 64`, магия, `trailer_crc32`, `rows == R`, `rec_session`/`seg_seq`/`hdr_crc32` равны шапке, `row_seq_last` = последней строке. Иначе сегмент неподтверждён, хвост отбрасывается; строки проверяются своими CRC.
+3. В сегменте `row_seq` строки 0 равен `row_seq_first`, дальше строго +1 (по модулю 2^32); бит 4 — только у строки 0. В export бит 4 возможен у любой строки.
+4. Сегмент подтверждён, если трейлер верен и в `prev_fin_err` следующего нет битов 0, 1, 3. Бит 6 при верном трейлере — обрыв после fsync, данные целы.
+5. Ключ строки — (`rec_session`, `row_seq`). Тот же ключ с тем же содержимым — дубль; с другим — конфликт, сохранить и сообщить. Потери считаются по этому ключу, не по времени. Первая полученная строка с `row_seq = k > 0` без бита 5 означает: k строк сессии не получены.
+6. Начало строки = `timestamp − duration`; база времени — первая строка со снятым битом 6, а не `started_at`. Невозрастающий `timestamp` — «часы переставлены», не дефект. В сегментах v3–v5 `timestamp` — время записи на Flash, в export v5 — расчётное начало строки.
+7. Файл с `kind="segment"` без верного трейлера, в котором `R > 64`, меняется `rec_session`, рвётся `row_seq` или у строки `i > 0` стоят биты 4, 5, 7, — склеен старым приёмником: это стыки, а не дефект платы.
+
+### Baseline
+
+Baseline меняется только при Start, при восстановлении после перезагрузки и на первом снимке после него (до первой строки). Внутри одной `rec_session` он одинаков во всех сегментах; между сессиями — разный.
+Абсолютный спектр на строке `i` = baseline сессии + сумма строк сессии до `i` включительно — только до первой строки с битом 15, 2 или 12. После бита 15 абсолютный спектр = сумма строк начиная с неё; после бита 2 сумма занижена на неизвестную величину. Срезанное (`sat_lost`) по каналам не восстанавливается.
+
+### Как распознать события
+
+| Событие | Признаки |
+|---|---|
+| Обрыв питания | у открытого сегмента нет трейлера; следующий — новая сессия, биты 5 и 7, нет `prev_fin_err` и `prev_session_rows_lost` |
+| Штатная перезагрузка | `prev_fin_err = 0`, `prev_session_rows_lost = n`, в `gap_causes` бит 13 при n > 0 |
+| Clear | `gap_causes` бит 14, `cleared_seq_min..max` |
+| Стоп/Старт | новая сессия, бит 5 |
+| Сброс прибора | бит 15 |
+| Сегмент пропал | на него ссылается `prev_seg_seq`, а файла нет |
+
+### Склейка и `.segments.jsonl`
+
+Склейка: шапка `stitched`, baseline первого сегмента, затем только строки (без трейлеров). Разные `row_stride` или калибровки — разные файлы. Рядом `<имя>.segments.jsonl`, по строке JSON на сегмент: `seg_seq`, `name`, `rec_session`, `file_row_index`, `rows`, `hdr`, `hdr_crc_ok`, `trailer` (hex или null), `confirmed`, `sha256`, `baseline_crc32`; для первого сегмента каждой сессии — `baseline_b64` или путь к файлу baseline.
 
 ---
 
@@ -260,6 +388,8 @@ t[i] = started_at + sum(duration[0..i-1])
 Если поле `timestamp` присутствует в `row_fields`, метка времени читается прямо из строки (uint32, UTC, секунды). `0` = неизвестно.
 Поле `timestamp` имеет приоритет над реконструированным значением.
 
+Смысл значения зависит от версии: в сегментах v3–v5 это время записи строки на Flash (не раньше конца интервала), в export v5 — расчётное начало строки, в v6 — конец интервала (`"meaning":"row_end"`).
+
 ---
 
 ## Сжатие (v3, `compressed: true`)
@@ -470,50 +600,51 @@ E(ch) = a[0] + a[1]·ch + a[2]·ch² + …
 GET /api/waterfall/segments
 ```
 
-Ответ `200 application/json`:
+Ответ `200 application/json` — **массив** (пустой — `[]`):
 
 ```json
-{
-  "segments": [
-    {"name": "seg_00000.aswf", "size": 1056870, "finalized": true},
-    {"name": "seg_00001.aswf", "size": 524904,  "finalized": false}
-  ],
-  "ring_capacity": 64,
-  "seg_count": 2
-}
+[
+  {"name": "seg_00000.aswf", "idx": 0, "bytes": 1088200, "rows": 64, "finalized": true,
+   "seg_seq": 41, "started_at": 1700000000, "clean": true, "fin_err": 0},
+  {"name": "seg_00001.aswf", "idx": 1, "bytes": 53298, "rows": 1, "finalized": false,
+   "seg_seq": 42, "started_at": null, "clean": null, "fin_err": null}
+]
 ```
 
-`finalized: false` — сегмент открыт; `saved_rows=0`, число строк вычислить по размеру.
+`finalized: false` — сегмент открыт; число строк вычислить по размеру.
+`clean`: `true` — в конце файла верный трейлер, `false` — трейлера нет, `null` — файл до v6 или состояние неизвестно.
+
+Входящие запросы Basic-авторизации не требуют; `delete` и `window` защищены CSRF-проверкой.
 
 ### Скачивание сегмента
 
 ```
 GET /api/waterfall/segment?name=seg_00000.aswf
-Authorization: Basic <base64(login:password)>
 ```
 
-Ответ `200 application/octet-stream`.
+Ответ `200 application/octet-stream`; `503 segment-busy` с `Retry-After`, если файл занят.
 
 ### Удаление (подтверждение приёма)
 
 ```
 POST /api/waterfall/segment/delete?name=seg_00000.aswf
-Authorization: Basic <base64(login:password)>
 ```
+
+`{"ok":true,"queued":true}` — принято в очередь (ещё не удалено); `not-deletable`; `503 busy`.
 
 ### Экспорт кольца ОЗУ в ASWF
 
 ```
-GET /api/waterfall/export.aswf
-Authorization: Basic <base64(login:password)>
+GET /api/waterfall/export.aswf[?rows=N]
 ```
 
-Ответ `200 application/octet-stream` — полный файл ASWF актуальной версии (текущая прошивка — v5).
-
-Экспортирует текущее кольцо PSRAM (последние `ring_capacity` строк) в единый файл ASWF v5.
-Baseline-секция отсутствует (кольцо — скользящее окно, не полная сессия).
-Поля строки: `spectrum`, `duration`, `timestamp`, `latitude` (NaN), `longitude` (NaN), `dose_rate`, `temperature`, `crc32`.
+Ответ `200 application/octet-stream` — файл ASWF v6 с `kind="export"` и трейлером: строки кольца PSRAM (все или последние N), без baseline-секции.
+Строка, вытесненная из кольца во время выдачи, пропускается: у следующей стоят биты 4 и 8, число пропущенных — в `rows_lost_in`.
 Возвращает `404`, если данных ещё нет.
+
+### Статус
+
+`GET /api/waterfall/status` — поля v5 и `status_ver` (6), `rec_session`, `row_seq_next`, `rows_lost`, `seg_open_fail`, `fin_err`, `sat_rows`, `sat_lost`, `tail_lost`, `resync_no_row`, `seg_evicted_delivered`, `cleared_segs`. `seg_lost` — сегменты, найденные при загрузке пустыми; `seg_evicted` — удалены кольцом, из них `seg_evicted_delivered` уже были выгружены; `seg_dropped` — устаревший синоним `seg_lost`.
 
 > **Примечание об именовании полей:** firmware использует `"name":"dose_rate"` с `"unit":"usv_h"` в `row_fields`;
 > в документации применяется псевдоним `dose_rate_usv_h` для ясности. Парсер должен поддерживать оба варианта.
@@ -536,44 +667,42 @@ Baseline-секция отсутствует (кольцо — скользящ�
 > несовпадающие форматы по отдельным файлам `<base>__s<stride>.aswf`; ниже — склейка
 > сегментов **одного** формата.
 
+Из каждого файла берётся только целое число строк — трейлер v6 и неполный хвост отбрасываются.
+
 ```python
-import json, struct
+import json, struct, zlib
 from pathlib import Path
 
-def merge_aswf(paths_sorted, out_path):
-    HDR_RESERVE = 4096
-    files  = [Path(p).read_bytes() for p in paths_sorted]
-    first  = files[0]
-    hlen   = struct.unpack_from("<I", first, 4)[0]
-    hdr    = json.loads(first[8:8 + hlen].decode("utf-8"))
+DROP = ("rec_session", "row_seq_first", "prev_rec_session", "prev_seg_seq", "prev_fin_err",
+        "gap_causes", "rows_lost_before", "prev_session_rows_lost", "cleared_seq_min",
+        "cleared_seq_max", "seg_seq", "total_at_open", "baseline_crc32", "hdr_crc32")
+
+def split(buf):
+    hlen = struct.unpack_from("<I", buf, 4)[0]
+    hdr = json.JSONDecoder().raw_decode(buf[8:8 + hlen].decode("utf-8"))[0]
+    base = (hdr.get("baseline") or {}).get("channels", 0) * 4
+    p = 8 + hlen + base
     stride = hdr.get("row_stride", hdr["channels"] * 2)
+    rows = buf[p:p + (len(buf) - p) // stride * stride]
+    return hdr, buf[8 + hlen:p], rows, stride
 
-    # baseline берём из первого файла (если есть)
-    baseline_bytes = 0
-    baseline_data  = b""
-    if "baseline" in hdr:
-        _b = hdr["baseline"]
-        baseline_bytes = (_b.get("channels") or _b.get("count") or 0) * 4
-        baseline_data  = first[8 + hlen:8 + hlen + baseline_bytes]
-
-    payload = b""
-    for buf in files:
-        h2 = struct.unpack_from("<I", buf, 4)[0]
-        bl = baseline_bytes if "baseline" in hdr else 0
-        payload += buf[8 + h2 + bl:]
-
-    hdr["saved_rows"] = len(payload) // stride
-    hdr["saved_at"]   = 0
-
-    hdr_bytes = json.dumps(hdr, ensure_ascii=False).encode("utf-8")
-    hdr_bytes = hdr_bytes.ljust(HDR_RESERVE)
-
-    with open(out_path, "wb") as f:
-        f.write(b"ASWF")
-        f.write(struct.pack("<I", HDR_RESERVE))
-        f.write(hdr_bytes)
-        f.write(baseline_data)
-        f.write(payload)
+def merge_aswf(paths_sorted, out_path):
+    parts = [split(Path(p).read_bytes()) for p in paths_sorted]
+    hdr, baseline, _, stride = parts[0]
+    if any(s != stride or h.get("calibration") != hdr.get("calibration") for h, _, _, s in parts):
+        raise ValueError("different row_stride or calibration: stitch into separate files")
+    v6 = "hdr_crc32" in hdr
+    if v6:
+        for key in DROP:
+            hdr.pop(key, None)
+        hdr["kind"] = "stitched"
+    hdr["saved_rows"] = hdr["saved_at"] = 0
+    text = json.dumps(hdr, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    prefix = b"ASWF" + struct.pack("<I", 4096)
+    if v6:
+        body = text[:-1]
+        text = body + b',"hdr_crc32":%d}' % zlib.crc32(prefix + body)
+    Path(out_path).write_bytes(prefix + text.ljust(4096) + baseline + b"".join(r for _, _, r, _ in parts))
 ```
 
 ---
@@ -626,4 +755,5 @@ v4/v5 сдвинутой кашей — **всегда брать `row_stride` �
 | v3 full | + latitude + longitude + dose_rate | 16402 байт |
 | v4 | v3 full + crc32 | 16406 байт |
 | v5 | v3 full + temperature + crc32 | 16410 байт |
+| v6 | v5 + rec_session, row_seq, row_flags, sat_ch, sat_lost | 16426 байт |
 | v3/v5 compressed | переменная | — |
