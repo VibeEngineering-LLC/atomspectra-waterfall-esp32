@@ -96,6 +96,11 @@ def main():
                 bad += 1
                 continue
 
+            # all headers next to each other: quoted includes must see the mutated one
+            for h in os.listdir(main_dir):
+                if h.endswith(".h"):
+                    shutil.copy2(os.path.join(main_dir, h), os.path.join(tmpdir, h))
+
             idx = content.index(old)
             mutated = content[:idx] + new + content[idx + len(old):]
             with open(os.path.join(tmpdir, header), "w") as fh:

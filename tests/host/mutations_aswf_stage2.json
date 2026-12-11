@@ -1,0 +1,20 @@
+[
+ {"name": "V1_swap_flags_satch", "header": "aswf_v6.h", "test": "test_aswf_v6.c", "old": "aswf6_put16(out + 30, r->row_flags);\n    aswf6_put16(out + 32, r->sat_ch);", "new": "aswf6_put16(out + 32, r->row_flags);\n    aswf6_put16(out + 30, r->sat_ch);", "expect": "test_row_layout"},
+ {"name": "V2_fields_offset", "header": "aswf_v6.h", "test": "test_aswf_v6.c", "old": "\\\"offset\\\":16414", "new": "\\\"offset\\\":16416", "expect": "test_row_fields"},
+ {"name": "V3_trailer_offset", "header": "aswf_v6.h", "test": "test_aswf_v6.c", "old": "aswf6_put32(out + 36, t->sat_rows);", "new": "aswf6_put32(out + 32, t->sat_rows);", "expect": "test_trailer"},
+ {"name": "V4_stride_late", "header": "aswf_v6_hdr.h", "test": "test_aswf_v6.c", "old": "\\\"row_stride\\\":16426", "new": "\\\"pad\\\":\\\"....................................................................................................................................................................................................................................................................................\\\",\\\"row_stride\\\":16426", "expect": "test_hdr_stride_early"},
+ {"name": "V5_crc_without_prefix", "header": "aswf_v6_hdr.h", "test": "test_aswf_v6.c", "old": "c = aswf6_crc32_upd(0xFFFFFFFFu, pre, 8);", "new": "c = 0xFFFFFFFFu; (void)pre;", "expect": "test_hdr_crc"},
+ {"name": "V6_baseline_crc_zero", "header": "aswf_v6_hdr.h", "test": "test_aswf_v6.c", "old": "h->baseline_crc32)", "new": "0u)", "expect": "test_hdr_keys"},
+ {"name": "V7_restore_keeps_session", "header": "wf_v6_plan.h", "test": "test_aswf_v6.c", "old": "s->rec_session = id;", "new": "if (!from_restore) s->rec_session = id;", "expect": "test_session_id"},
+ {"name": "V8_first_by_seq0", "header": "wf_v6_plan.h", "test": "test_aswf_v6.c", "old": "if (s->first_pending) {", "new": "if (seq == 0) {", "expect": "test_first_flags"},
+ {"name": "V9_no_device_reset_bit", "header": "wf_v6_plan.h", "test": "test_aswf_v6.c", "old": "if (device_reset) f |= (uint16_t)ASWF6_F_DEVICE_RESET;", "new": "(void)device_reset;", "expect": "test_producer_flags"},
+ {"name": "V10_blob_only", "header": "wf_v6_plan.h", "test": "test_aswf_v6.c", "old": "o->set_u32(ctx, \"seg_seq\", b->seg_seq);", "new": "", "expect": "test_nvs_commit"},
+ {"name": "V11_prev_lost_always", "header": "wf_v6_plan.h", "test": "test_aswf_v6.c", "old": "if (!wf6_blob_last_ok(b)) {", "new": "if (0) {", "expect": "test_prev_lost"},
+ {"name": "V12_prev_lost_overwrite", "header": "wf_v6_plan.h", "test": "test_aswf_v6.c", "old": "wf6_sat_add(b->have_prev_lost ? b->prev_session_rows_lost : 0, lost_rows)", "new": "lost_rows", "expect": "test_prev_lost"},
+ {"name": "V13_clear_not_saved", "header": "wf_v6_plan.h", "test": "test_aswf_v6.c", "old": "b->gap_causes |= ASWF6_F_CLEARED;", "new": "", "expect": "test_cleared"},
+ {"name": "V14_gap_same_file", "header": "wf_v6_plan.h", "test": "test_aswf_v6.c", "old": "return seg_rows > 0 && wf6_missing(s, seq) != 0;", "new": "(void)s; (void)seg_rows; (void)seq; return false;", "expect": "test_gap_close"},
+ {"name": "V15_no_rem64", "header": "wf_v6_plan.h", "test": "test_aswf_v6.c", "old": "payload % (long)stride != 64 || ", "new": "", "expect": "test_clean"},
+ {"name": "V16_export_no_gap_bits", "header": "wf_v6_plan.h", "test": "test_aswf_v6.c", "old": "*flags |= (uint16_t)(ASWF6_F_GAP_BEFORE | ASWF6_F_GAP_RING);", "new": "(void)flags;", "expect": "test_export_gap"},
+ {"name": "V17_export_by_slot", "header": "wf_v6_plan.h", "test": "test_aswf_v6.c", "old": "if (cap == 0u || g >= total || total - g > count) return false;", "new": "if (cap == 0u || g >= total) return false; (void)count;", "expect": "test_ring_slot"},
+ {"name": "V18_stride_limit_32", "header": "wf_v6_plan.h", "test": "test_aswf_v6.c", "old": "(unsigned long)row_bytes + 128", "new": "(unsigned long)row_bytes + 32", "expect": "test_rollback_v5"}
+]
