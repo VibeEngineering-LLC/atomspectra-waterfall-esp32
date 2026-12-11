@@ -409,7 +409,7 @@ static esp_err_t h_export_aswf(httpd_req_t *req)
         uint16_t flags = info.flags;
         if (!wf6_export_step(&ex, copied, &flags)) continue;
 
-        float dose = spectrogram_compute_dose_rate(row, info.dur ? info.dur : s.interval_sec);
+        float dose = info.dose;   // то же значение, что записано в сегмент (считается один раз при захвате строки)
         aswf6_row_t r = {0};
         r.duration     = info.dur;
         r.timestamp    = info.ts;

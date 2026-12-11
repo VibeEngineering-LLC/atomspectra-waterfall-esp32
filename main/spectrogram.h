@@ -114,7 +114,7 @@ typedef struct {
 
 // ASWF v6: поля строки кольца для export (кроме самого спектра).
 typedef struct {
-    uint16_t dur; float temp; uint32_t ts; uint16_t flags; uint16_t sat_ch; uint32_t sat_lost;
+    uint16_t dur; float temp; uint32_t ts; uint16_t flags; uint16_t sat_ch; uint32_t sat_lost; float dose;
 } wf_row_info_t;
 
 // Колбэк рассылки новой строки (web_server регистрирует для WS-броадкаста).

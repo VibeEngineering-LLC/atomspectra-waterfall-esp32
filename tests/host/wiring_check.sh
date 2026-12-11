@@ -73,7 +73,8 @@ need spectrogram.c 1 'memcpy(s_prev, wf_ref_first_prev(s_ref_choice, s_ref_bins,
 need spectrogram.c 1 's_row[i]  = wf_row_delta_sat(s_wf_snap->bins[i], s_prev[i], reset, &sat_ch, &sat_lost);'
 # ASWF v6 этап 1: прошивка обязана звать функции-планы wf_write_plan.h, а не только тестировать их
 need spectrogram.c 1 'if (wf_row_skip_zero(s_wf_snap->valid, s_row, WF_CHANNELS)) {'
-need spectrogram.c 1 'if (s_seg_fp && wf6_must_close(&s_v6, s_seg_rows, g)) {'
+need spectrogram.c 1 'if (s_seg_fp && (wf6_must_close(&s_v6, s_seg_rows, g) || s_seg_rec_session != s_v6.rec_session)) {'
+need spectrogram.c 3 'if (!seg_finalize()) { FSUNLOCK(); return false; }'
 need spectrogram.c 1 'v6_seg_opened(seq);'
 need spectrogram.c 1 'v6_new_session(true);'
 need spectrogram.c 1 'v6_end_session(unwritten, true);'

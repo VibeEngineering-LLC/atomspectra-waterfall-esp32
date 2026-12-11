@@ -78,11 +78,12 @@ static inline bool aswf6_hdr_build(char buf[ASWF6_HDR_RESERVE],
             return false;
     }
 
+    if (h->is_segment && !aswf6_app(buf, cap, &n, ",\"total_at_open\":" "%" PRIu32, h->total_at_open))
+        return false;   /* у export накопленного счёта нет */
     if (!aswf6_app(buf, cap, &n,
-                   ",\"total_at_open\":" "%" PRIu32
                    ",\"interval_sec\":" "%" PRIu32
                    ",\"started_at\":%ld",
-                   h->total_at_open, h->interval_sec, h->started_at))
+                   h->interval_sec, h->started_at))
         return false;
 
     if (h->has_temp) {

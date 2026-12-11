@@ -1,6 +1,7 @@
 /* wf_v6_fw.inc – included mid-file in spectrogram.c */
 
-typedef struct { uint32_t ts; uint16_t flags; uint16_t sat_ch; uint32_t sat_lost; } wf_row_meta_t; /* 12 B per ring row */
+typedef struct { uint32_t ts; uint16_t flags; uint16_t sat_ch; uint32_t sat_lost; float dose; } wf_row_meta_t; /* 16 B per ring row; dose = one value for segment and export */
+#define WF_ROW_META_DOSE 1
 static wf_row_meta_t *s_meta;            /* ring, parallel to s_ring (PSRAM) */
 static wf6_state_t    s_v6;              /* writer state (under FSLOCK) */
 static wf6_blob_t     s_blob;            /* in-memory copy of NVS blob "wf_seg" */
@@ -210,6 +211,7 @@ static void v6_row_meta(wf_row_meta_t *m, uint16_t sat_ch, uint32_t sat_lost,
     time_t now = time(NULL);
     bool   synced = now >= (time_t)WF_SANE_EPOCH;
 
+    LOCK();   /* s_pending_flags is also changed by flush_tail under LOCK */
     m->ts = synced ? (uint32_t)now : 0;
     m->flags = wf6_producer_flags(sat_ch,
                                   device_reset || s_carry_reset,
@@ -221,14 +223,17 @@ static void v6_row_meta(wf_row_meta_t *m, uint16_t sat_ch, uint32_t sat_lost,
 
     s_pending_flags = 0;
     s_carry_reset   = false;
+    UNLOCK();
 }
 
 /* ---- resync without a row ---- */
 
 static void v6_resync_no_row(void)
 {
+    LOCK();
     s_resync_no_row++;
     s_pending_flags |= ASWF6_F_RESYNC_BEFORE;
+    UNLOCK();
 }
 
 /* ---- baseline CRC ---- */
@@ -267,6 +272,7 @@ bool spectrogram_copy_ring_row_ex(uint32_t g, uint32_t epoch,
         info->flags   = s_meta[slot].flags;
         info->sat_ch  = s_meta[slot].sat_ch;
         info->sat_lost= s_meta[slot].sat_lost;
+        info->dose    = s_meta[slot].dose;
         ok = true;
     }
     UNLOCK();

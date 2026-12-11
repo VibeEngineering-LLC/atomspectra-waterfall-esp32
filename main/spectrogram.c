@@ -1357,8 +1357,8 @@ static bool seg_write_row(const uint8_t *row, uint16_t dur, float temp, const wf
     FSLOCK();
     if (!wf_row_is_current(row_epoch, s_wf_epoch)) { FSUNLOCK(); return true; }   // row of a previous recording session
     /* ASWF v6: inside one segment row_seq grows strictly by 1; a gap closes the file */
-    if (s_seg_fp && wf6_must_close(&s_v6, s_seg_rows, g)) {
-        seg_finalize();
+    if (s_seg_fp && (wf6_must_close(&s_v6, s_seg_rows, g) || s_seg_rec_session != s_v6.rec_session)) {
+        if (!seg_finalize()) { FSUNLOCK(); return false; }   // файл не закрыт: строку не писать, повтор позже
         wait_after_seg_close();
     }
     // #FW-14: здесь только ролловер по строкам; возрастной (10 мин,
@@ -1373,12 +1373,12 @@ static bool seg_write_row(const uint8_t *row, uint16_t dur, float temp, const wf
                                   calib_export_present(s_snap), s_snap->calibration, CALIB_COEFFS)) {
             ESP_LOGW(TAG, "interval/calibration changed: closing segment");
             s_seg_close_flags |= 1u;
-            seg_finalize();
+            if (!seg_finalize()) { FSUNLOCK(); return false; }   // файл не закрыт: строку не писать, повтор позже
             wait_after_seg_close();
         }
     }
     if (s_seg_fp && s_seg_rows >= WF_SEG_MAX_ROWS) {
-        seg_finalize();
+        if (!seg_finalize()) { FSUNLOCK(); return false; }   // файл не закрыт: строку не писать, повтор позже
         /* fclose of ~1 MiB segment can starve USB; drain 2 quiet windows
          * before fopen/baseline of the next segment (class B at rollover). */
         wait_after_seg_close();
@@ -1395,7 +1395,7 @@ static bool seg_write_row(const uint8_t *row, uint16_t dur, float temp, const wf
     if (!s_seg_fp) { FSUNLOCK(); return false; }
     if (s_seg_fp) {
         v6_row_pack(s_row_pack, row, dur, temp,
-                    spectrogram_compute_dose_rate((const uint16_t *)row, dur), meta, g);
+                    meta->dose, meta, g);   // доза посчитана один раз при захвате строки (wf_task): сегмент и export берут одно значение
         bool ok = fwrite_quiet_slices(s_seg_fp, s_row_pack, WF_ROW_STRIDE);
         if (!ok) {
             s_seg_row_err |= WF_FIN_ROW_WRITE;
@@ -1631,6 +1631,7 @@ static void wf_task(void *arg)
 
         wf_row_meta_t meta;
         v6_row_meta(&meta, sat_ch, sat_lost, reset, dev_time_back);
+        meta.dose = spectrogram_compute_dose_rate(s_row, dur);   // единственный расчёт дозы строки
 
         LOCK();
         ring_push(s_row, dur, temp_v, &meta);
@@ -1686,7 +1687,7 @@ static void wf_fs_task(void *arg)
                 /* ASWF v6: persist off is a gap in the session: close the file, count the row */
                 FSLOCK();
                 if (wf_row_is_current(row_epoch, s_wf_epoch)) {
-                    if (s_seg_fp) seg_finalize();
+                    if (s_seg_fp && !seg_finalize()) { FSUNLOCK(); break; }   // файл не закрыт: строку не терять, повтор позже
                     wf6_note_lost(&s_v6, 1, ASWF6_F_GAP_PERSIST);
                 }
                 FSUNLOCK();
@@ -1901,6 +1902,14 @@ int spectrogram_start(void)
     FSLOCK();
     for (int i = 0; i < 6 && s_seg_fp; i++) {       // закрыть огрызок от прошлой записи
         if (!seg_finalize()) ESP_LOGE(TAG, "start: previous segment finalize failed");
+    }
+    if (s_seg_fp) {   // финализация не удалась 6 раз: закрыть без неё, иначе строки новой сессии попадут в файл прошлой
+        ESP_LOGE(TAG, "start: previous segment abandoned (not finalized)");
+        fclose(s_seg_fp); s_seg_fp = NULL;
+        seg_reg_close_dropped(s_seg_cur, s_seg_rows);
+        v6_seg_finalized(WF_FIN_NOT_FINALIZED);
+        s_seg_cur = 0xFFFFFFFFu; s_seg_rows = 0;
+        s_seg_prep_done = false; s_seg_row_err = 0;
     }
     // ASWF v6: строки прошлой сессии, не дописанные за время ожидания, затем новая сессия
     LOCK();
@@ -2254,6 +2263,7 @@ int spectrogram_clear(void)
     if (s_seg_pinned == pinned_before)
         s_seg_pinned = 0xFFFFFFFFu;
     s_seg_next = 0;
+    s_seg_open_fail = 0;                           // ASWF v6: счётчик /status обнуляется Clear, как остальные
     v6_on_cleared(cl_count, cl_min, cl_max);       // ASWF v6: бит CLEARED + диапазон в blob, новая сессия
     spectrogram_clear_end_pending();
     FSUNLOCK();
@@ -2352,7 +2362,7 @@ int spectrogram_export_snapshot(wf_seg_reg_t *reg, int reg_cap, uint16_t *durs,
 {
     LOCK();
     int n = (reg && reg_cap > 0) ? reg_snapshot_locked(reg, reg_cap) : 0;
-    if (st) *st = s_status;
+    if (st) { *st = s_status; st->rec_session = s_v6.rec_session; }   // s_status.rec_session никем не заполняется: брать из писателя
     if (epoch) *epoch = s_wf_epoch;
     if (durs && s_dur && s_capacity) {       // не готов (PSRAM) — длительностей нет, 0 = номинал
         size_t cnt = s_count < dur_cap ? s_count : dur_cap;
@@ -2362,7 +2372,6 @@ int spectrogram_export_snapshot(wf_seg_reg_t *reg, int reg_cap, uint16_t *durs,
     UNLOCK();
     return n;
 }
-
 size_t spectrogram_stream_window(uint16_t *bounce, size_t max_rows,
                                  uint32_t *first_total_index,
                                  wf_emit_cb_t emit, void *ctx)
