@@ -167,7 +167,8 @@ static inline void wf6_blob_not_finalized(wf6_blob_t *b)
 static inline bool wf6_blob_last_ok(const wf6_blob_t *b)
 {
     /* fin_err bits: fflush(0), fsync(1), fclose(2), size(3) all clear */
-    return b->fin_state == WF6_FIN_DONE && (b->fin_err & 0x0Fu) == 0;
+    /* bit 6 (not finalized, e.g. segment dropped after a write error) also blocks */
+    return b->fin_state == WF6_FIN_DONE && (b->fin_err & 0x4Fu) == 0;
 }
 
 static inline void wf6_blob_end_session(wf6_blob_t *b, uint32_t lost_rows)
