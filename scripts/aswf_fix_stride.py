@@ -27,10 +27,13 @@ def fix(path_in: str, path_out: str | None = None):
     hlen = struct.unpack_from("<I", buf, 4)[0]
     hdr = json.loads(bytes(buf[8:8 + hlen]).decode("utf-8"))
     ch = hdr["channels"]
-    payload = len(buf) - 8 - hlen
+    bl = hdr.get("baseline") or {}
+    payload = len(buf) - 8 - hlen - (bl.get("channels") or bl.get("count") or 0) * 4
+    if buf[-64:-60] == b"ASWT":  # трейлер v6 — не строки
+        payload -= 64
     declared = hdr.get("row_stride", ch * 2)
-    # верный stride = кратный payload, в окне [ch*2 .. ch*2+64]
-    good = [s for s in range(ch * 2, ch * 2 + 65) if payload % s == 0]
+    # верный stride = кратный payload, в окне [ch*2 .. ch*2+64]; объявленный — в приоритете
+    good = sorted((s for s in range(ch * 2, ch * 2 + 65) if payload % s == 0), key=lambda s: s != declared)
     if not good:
         print(f"НЕ найден кратный stride (payload={payload}, ch={ch}) — файл иной структуры")
         return
