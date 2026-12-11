@@ -17,8 +17,136 @@ no external schema to parse.
 | **v2** | +2-byte uint16 LE duration appended to each row. `row_stride=16386`, `row_time` in header. |
 | **v3** | Self-describing `row_fields`. Per-row timestamp, GPS, dose rate. Baseline section. Compression flag. `row_stride=16402`. |
 | **v4** | +per-row `crc32` (row integrity, `covers=16402`). `row_stride=16406`. Header gains `seg_seq` and `total_at_open` (dropped-segment detection and reconciliation). |
-| **v5** | +`temperature` (float32, detector °C) before `crc32` → `crc32.offset/covers` shift to `16406`. `row_stride=16410`. **Current firmware format** (`firmware-v1.0.11`, #FW-41). |
+| **v5** | +`temperature` (float32, detector °C) before `crc32` → `crc32.offset/covers` shift to `16406`. `row_stride=16410` (`firmware-v1.0.11`, #FW-41). |
 | — | `firmware-v1.2.15` (#FW-62, geometry unchanged): `temp_at_open` and `calib_changed` added to the header — not a new format version, `row_stride` unchanged, just two optional JSON header fields. |
+| **v6** | +`rec_session`, `row_seq`, `row_flags`, `sat_ch`, `sat_lost` → `row_stride=16426`, `crc32` covers 16422 B. Header and baseline checksums. 64-byte trailer at the end of the file. `timestamp` is the end of the interval. See "ASWF v6". |
+
+---
+
+## ASWF v6
+
+The sections after this one describe v1–v5; everything that differs in v6 is here. All numbers are little-endian.
+
+### File structure
+
+```
+"ASWF" | hlen u32 (4096) | JSON header | baseline 32768 B (segment/stitched only) | rows of 16426 B | trailer 64 B
+```
+
+`P = 8 + hlen + B` (B = 32768 or 0). `R = (size − P) // 16426`, `rem = (size − P) % 16426`.
+A finalized segment and an export carry the trailer. Older readers drop it as an incomplete row.
+
+### Row (stride 16426)
+
+| Field | Type | Offset | Meaning |
+|---|---|---|---|
+| spectrum | uint16[8192] | 0 | counts in the interval, clipped at 65535 |
+| duration | uint16 | 16384 | device time, s |
+| timestamp | uint32 | 16386 | unix time of the **end** of the interval; 0 if bit 6 |
+| latitude, longitude | float32 | 16390, 16394 | NaN = no data |
+| dose_rate | float32 | 16398 | µSv/h, NaN = none |
+| temperature | float32 | 16402 | detector °C, NaN = none |
+| rec_session | uint32 | 16406 | recording session (new on Start, Clear, restore after reboot) |
+| row_seq | uint32 | 16410 | row number within the session, from 0 |
+| row_flags | uint16 | 16414 | bits below |
+| sat_ch | uint16 | 16416 | channels whose increment exceeded 65535 |
+| sat_lost | uint32 | 16418 | total clipped counts (saturating) |
+| crc32 | uint32 | 16422 | zlib CRC32 of row bytes `[0, 16422)` |
+
+| `row_flags` bit | Name | Meaning |
+|---|---|---|
+| 0 | SAT | `sat_ch > 0` |
+| 1 | ZERO_AFTER_RESET | reserved: the board does not write an all-zero row after Reset |
+| 2 | RESYNC_BEFORE | reference resync without a row just before: counts lost |
+| 3 | DEV_TIME_BACK | device time went backwards, `duration = 0` |
+| 4 | GAP_BEFORE | `row_seq` gap before this row; cause in bits 8–13 |
+| 5 | SESSION_FIRST | first row of the session written to flash (not set in exports) |
+| 6 | CLOCK_UNSYNCED | board clock not synchronized, `timestamp = 0` |
+| 7 | REBOOT_BEFORE | session started by restore after reboot (together with bit 5) |
+| 8 | GAP_RING | RAM ring overflow |
+| 9 | GAP_OPEN_FAIL | segment failed to open |
+| 10 | GAP_WRITE_FAIL | row write failed |
+| 11 | GAP_PERSIST | writing to flash was switched off |
+| 12 | GAP_TAIL_LOST | tail lost before a device Reset |
+| 13 | GAP_SHUTDOWN | rows not written at an orderly reboot (in header `gap_causes`) |
+| 15 | DEVICE_RESET | the device zeroed its accumulation: the row counts from zero |
+
+Row content for duplicate comparison is bytes `[0, 16414)` and `[16416, 16422)` (without `row_flags` and `crc32`).
+
+### Header
+
+v5 keys are unchanged (`version` = 6; `total_at_open` in segments only; `saved_rows` and `saved_at` always 0).
+`row_fields` has 13 descriptors; `timestamp` carries `"meaning":"row_end"`. `version` and `row_stride` are within the first 319 bytes of JSON.
+New keys are appended at the end in this order:
+
+| Key | In | Meaning |
+|---|---|---|
+| kind | all | `"segment"`, `"export"`, `"stitched"` (written by a receiver) |
+| rec_session | segment, export | equals the field of every row |
+| row_seq_first | segment | `row_seq` of the first row |
+| prev_rec_session | first segment of a session | session of the previous segment |
+| prev_seg_seq | segment | last committed segment |
+| prev_fin_err | segment | finalization result mask of `prev_seg_seq`: 0 fflush, 1 fsync, 2 fclose, 3 size, 4 row write, 5 row fsync, 6 not finalized. Absent = unknown |
+| gap_causes | segment | bits 8–13 as in `row_flags`; bit 14 = Clear happened |
+| rows_lost_before | segment | rows of this session lost since the last written one |
+| prev_session_rows_lost | first segment of a session | rows of the previous session not written at Start or orderly reboot; only if its last segment was finalized successfully |
+| cleared_seq_min, cleared_seq_max | with bit 14 | range of `seg_seq` erased by Clear |
+| sat_policy | all | `"clip"` |
+| baseline_crc32 | segment | CRC32 of bytes `[8+hlen, P)` |
+| hdr_crc32 | all | **last key**; CRC32 of file bytes `[0, 8 + pos)`, `pos` being the position of `,"hdr_crc32":` in the JSON |
+
+Check `hdr_crc32` whenever present, regardless of `version`; it is mandatory if `row_fields` contains `row_seq`.
+
+A `kind="stitched"` header drops `rec_session`, `row_seq_first`, `prev_*`, `gap_causes`, `rows_lost_before`, `cleared_seq_*`, `seg_seq`, `total_at_open`, `baseline_crc32`; `hdr_crc32` is recomputed; the baseline is that of the first segment.
+
+### Trailer (64 B)
+
+| Offset | Field | Meaning |
+|---|---|---|
+| 0 | magic | `"ASWT"` |
+| 4, 6 | trailer_ver u16, trailer_len u16 | 1, 64 |
+| 8 | rows | row count |
+| 12, 16 | row_seq_first, row_seq_last | |
+| 20 | seg_seq | 0 in an export |
+| 24 | rec_session | |
+| 28 | hdr_crc32 | equals the header |
+| 36, 40 | sat_rows, sat_lost_total | |
+| 44 | rows_lost_in | export: rows evicted from the ring while sending; segment: 0 |
+| 48 | seg_flags | bit 0 = segment closed because interval or calibration changed |
+| 52 | saved_at | unix time or 0 |
+| 60 | trailer_crc32 | CRC32 of bytes 0..59 |
+
+Bytes 32–35 and 56–59 are reserved, 0. All fields are uint32 unless noted.
+
+### Reader rules
+
+1. Check `"ASWF"`, decode the first complete JSON object, check `hdr_crc32`; for a segment also `baseline_crc32`.
+2. The trailer is valid only if all hold: `rem == 64`, magic, `trailer_crc32`, `rows == R`, `rec_session`/`seg_seq`/`hdr_crc32` equal the header, `row_seq_last` equals the last row. Otherwise the segment is unconfirmed and the tail is dropped; rows are still checked by their own CRC.
+3. In a segment, row 0 has `row_seq == row_seq_first`, then strictly +1 (mod 2^32); bit 4 only on row 0. In an export bit 4 may appear on any row.
+4. A segment is confirmed if its trailer is valid and the next segment's `prev_fin_err` has none of bits 0, 1, 3. Bit 6 with a valid trailer means power was lost after the finalization fsync: data is intact.
+5. The row key is (`rec_session`, `row_seq`). Same key and same content is a duplicate; different content is a conflict: keep and report. Count losses by this key, not by time. A first received row with `row_seq = k > 0` without bit 5 means k rows of the session were not received.
+6. Row start = `timestamp − duration`; take the time base from the first row with bit 6 clear, not from `started_at`. A non-increasing `timestamp` means the clock was changed, not a defect. In v3–v5 segments `timestamp` is the flash write time; in a v5 export it is the computed row start.
+7. A `kind="segment"` file without a valid trailer in which `R > 64`, `rec_session` changes, `row_seq` breaks, or a row `i > 0` has bit 4, 5 or 7 was concatenated by an older receiver: these are seams, not board defects.
+
+### Baseline
+
+The baseline changes only at Start, at restore after reboot, and on the first snapshot after it (before the first row). It is identical in all segments of one `rec_session` and differs between sessions.
+Absolute spectrum at row `i` = session baseline + sum of session rows up to `i`, valid only up to the first row with bit 15, 2 or 12. After bit 15 the absolute spectrum is the sum of rows starting there; after bit 2 the sum is short by an unknown amount. Clipped counts (`sat_lost`) cannot be restored per channel.
+
+### Recognising events
+
+| Event | Signs |
+|---|---|
+| Power loss | the open segment has no trailer; the next one starts a new session, bits 5 and 7, no `prev_fin_err`, no `prev_session_rows_lost` |
+| Orderly reboot | `prev_fin_err = 0`, `prev_session_rows_lost = n`, bit 13 in `gap_causes` if n > 0 |
+| Clear | `gap_causes` bit 14, `cleared_seq_min..max` |
+| Stop/Start | new session, bit 5 |
+| Device Reset | bit 15 |
+| Segment missing | `prev_seg_seq` refers to it, the file is absent |
+
+### Stitching and `.segments.jsonl`
+
+A stitched file has a `stitched` header, the baseline of the first segment, then rows only (no trailers). Different `row_stride` or calibration go to different files. Next to it, `<name>.segments.jsonl` holds one JSON line per segment: `seg_seq`, `name`, `rec_session`, `file_row_index`, `rows`, `hdr`, `hdr_crc_ok`, `trailer` (hex or null), `confirmed`, `sha256`, `baseline_crc32`; for the first segment of each session also `baseline_b64` or a path to a baseline file.
 
 ---
 
@@ -261,6 +389,8 @@ When `started_at == 0` (NTP not synced), the time axis is relative only.
 
 If `timestamp` is present in `row_fields`, the row timestamp is read directly from the row (uint32, UTC, seconds). `0` = unknown; fall back to reconstruction from `started_at`.
 
+The meaning depends on the version: in v3–v5 segments it is the time the row was written to flash (not earlier than the end of the interval), in a v5 export it is the computed row start, in v6 it is the end of the interval (`"meaning":"row_end"`).
+
 ---
 
 ## Compression (v3, `compressed: true`)
@@ -462,50 +592,51 @@ If absent, use channel number as the X axis.
 GET /api/waterfall/segments
 ```
 
-Response `200 application/json`:
+Response `200 application/json` — an **array** (empty: `[]`):
 
 ```json
-{
-  "segments": [
-    {"name": "seg_00000.aswf", "size": 1056870, "finalized": true},
-    {"name": "seg_00001.aswf", "size": 524904,  "finalized": false}
-  ],
-  "ring_capacity": 64,
-  "seg_count": 2
-}
+[
+  {"name": "seg_00000.aswf", "idx": 0, "bytes": 1088200, "rows": 64, "finalized": true,
+   "seg_seq": 41, "started_at": 1700000000, "clean": true, "fin_err": 0},
+  {"name": "seg_00001.aswf", "idx": 1, "bytes": 53298, "rows": 1, "finalized": false,
+   "seg_seq": 42, "started_at": null, "clean": null, "fin_err": null}
+]
 ```
 
-`finalized: false` — segment still open; `saved_rows=0`, compute row count from file size.
+`finalized: false` — segment still open; compute the row count from the file size.
+`clean`: `true` — a valid trailer ends the file, `false` — no trailer, `null` — pre-v6 file or unknown.
+
+Incoming requests need no Basic auth; `delete` and `window` are protected by a CSRF check.
 
 ### Download a Segment
 
 ```
 GET /api/waterfall/segment?name=seg_00000.aswf
-Authorization: Basic <base64(login:password)>
 ```
 
-Response `200 application/octet-stream`.
+Response `200 application/octet-stream`; `503 segment-busy` with `Retry-After` if the file is in use.
 
 ### Delete a Segment (confirm receipt)
 
 ```
 POST /api/waterfall/segment/delete?name=seg_00000.aswf
-Authorization: Basic <base64(login:password)>
 ```
+
+`{"ok":true,"queued":true}` — queued (not yet deleted); `not-deletable`; `503 busy`.
 
 ### Export RAM Ring as ASWF
 
 ```
-GET /api/waterfall/export.aswf
-Authorization: Basic <base64(login:password)>
+GET /api/waterfall/export.aswf[?rows=N]
 ```
 
-Response `200 application/octet-stream` — complete ASWF file of the current version (firmware currently writes v5).
-
-Exports the current PSRAM ring (last `ring_capacity` rows) as a single ASWF v5 file.
-No baseline section (ring is a rolling window, not a full session).
-Row fields: `spectrum`, `duration`, `timestamp`, `latitude` (NaN), `longitude` (NaN), `dose_rate`, `temperature`, `crc32`.
+Response `200 application/octet-stream` — an ASWF v6 file with `kind="export"` and a trailer: the PSRAM ring rows (all or the last N), no baseline section.
+A row evicted from the ring while sending is skipped: the next one has bits 4 and 8, the count is in `rows_lost_in`.
 Returns `404` if no data has been recorded yet.
+
+### Status
+
+`GET /api/waterfall/status` — v5 fields plus `status_ver` (6), `rec_session`, `row_seq_next`, `rows_lost`, `seg_open_fail`, `fin_err`, `sat_rows`, `sat_lost`, `tail_lost`, `resync_no_row`, `seg_evicted_delivered`, `cleared_segs`. `seg_lost` — segments found empty at boot; `seg_evicted` — removed by the ring, of which `seg_evicted_delivered` had already been offloaded; `seg_dropped` is a deprecated alias of `seg_lost`.
 
 > **Note on field naming:** The device firmware uses `"name":"dose_rate"` with `"unit":"usv_h"` in `row_fields`;
 > this doc uses the alias `dose_rate_usv_h` for clarity. Parsers should handle both names.
@@ -528,43 +659,42 @@ The open segment (`finalized: false`) does not count toward the limit.
 > routes mismatched formats into separate files `<base>__s<stride>.aswf`; the code below merges
 > segments of **one** format.
 
+Only a whole number of rows is taken from each file: the v6 trailer and any partial tail are dropped.
+
 ```python
-import json, struct
+import json, struct, zlib
 from pathlib import Path
 
-def merge_aswf(paths_sorted, out_path):
-    HDR_RESERVE = 4096
-    files  = [Path(p).read_bytes() for p in paths_sorted]
-    first  = files[0]
-    hlen   = struct.unpack_from("<I", first, 4)[0]
-    hdr    = json.loads(first[8:8 + hlen].decode("utf-8"))
+DROP = ("rec_session", "row_seq_first", "prev_rec_session", "prev_seg_seq", "prev_fin_err",
+        "gap_causes", "rows_lost_before", "prev_session_rows_lost", "cleared_seq_min",
+        "cleared_seq_max", "seg_seq", "total_at_open", "baseline_crc32", "hdr_crc32")
+
+def split(buf):
+    hlen = struct.unpack_from("<I", buf, 4)[0]
+    hdr = json.JSONDecoder().raw_decode(buf[8:8 + hlen].decode("utf-8"))[0]
+    base = (hdr.get("baseline") or {}).get("channels", 0) * 4
+    p = 8 + hlen + base
     stride = hdr.get("row_stride", hdr["channels"] * 2)
+    rows = buf[p:p + (len(buf) - p) // stride * stride]
+    return hdr, buf[8 + hlen:p], rows, stride
 
-    baseline_bytes = 0
-    baseline_data  = b""
-    if "baseline" in hdr:
-        _b = hdr["baseline"]
-        baseline_bytes = (_b.get("channels") or _b.get("count") or 0) * 4
-        baseline_data  = first[8 + hlen:8 + hlen + baseline_bytes]
-
-    payload = b""
-    for buf in files:
-        h2 = struct.unpack_from("<I", buf, 4)[0]
-        bl = baseline_bytes if "baseline" in hdr else 0
-        payload += buf[8 + h2 + bl:]
-
-    hdr["saved_rows"] = len(payload) // stride
-    hdr["saved_at"]   = 0
-
-    hdr_bytes = json.dumps(hdr, ensure_ascii=False).encode("utf-8")
-    hdr_bytes = hdr_bytes.ljust(HDR_RESERVE)
-
-    with open(out_path, "wb") as f:
-        f.write(b"ASWF")
-        f.write(struct.pack("<I", HDR_RESERVE))
-        f.write(hdr_bytes)
-        f.write(baseline_data)
-        f.write(payload)
+def merge_aswf(paths_sorted, out_path):
+    parts = [split(Path(p).read_bytes()) for p in paths_sorted]
+    hdr, baseline, _, stride = parts[0]
+    if any(s != stride or h.get("calibration") != hdr.get("calibration") for h, _, _, s in parts):
+        raise ValueError("different row_stride or calibration: stitch into separate files")
+    v6 = "hdr_crc32" in hdr
+    if v6:
+        for key in DROP:
+            hdr.pop(key, None)
+        hdr["kind"] = "stitched"
+    hdr["saved_rows"] = hdr["saved_at"] = 0
+    text = json.dumps(hdr, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    prefix = b"ASWF" + struct.pack("<I", 4096)
+    if v6:
+        body = text[:-1]
+        text = body + b',"hdr_crc32":%d}' % zlib.crc32(prefix + body)
+    Path(out_path).write_bytes(prefix + text.ljust(4096) + baseline + b"".join(r for _, _, r, _ in parts))
 ```
 
 ---
@@ -612,4 +742,5 @@ Always check `"version"` before parsing.
 | v3 full | + latitude + longitude + dose_rate | 16402 bytes |
 | v4 | v3 full + crc32 | 16406 bytes |
 | v5 | v3 full + temperature + crc32 | 16410 bytes |
+| v6 | v5 + rec_session, row_seq, row_flags, sat_ch, sat_lost | 16426 bytes |
 | v3/v5 compressed | variable | — |
