@@ -1,5 +1,11 @@
 # AtomSpectra → ESP32-S3 → Web UI
 
+> **Unofficial project.** Not affiliated with, endorsed, sponsored or approved by KB Radar.
+> Atom Spectra is a designation of its owner; used here only to identify compatibility.
+>
+> **Неофициальный проект.** Не связан с компанией КБ Радар и не одобрен, не спонсирован ею.
+> Atom Spectra — обозначение его владельца; используется только для указания совместимости.
+
 [🇷🇺 Русская версия](README.md) · **🇬🇧 English**
 
 A WiFi gateway for the **KB Radar "Atom Spectra"** gamma spectrometer, built on the ESP32-S3 with USB OTG Host.
