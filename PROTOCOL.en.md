@@ -159,8 +159,10 @@ Exchange runs over a virtual COM port, `8 N 1`, binary protocol **shproto**.
   the following byte back.
 - **CRC16:** Modbus algorithm (polynomial `0xA001`), computed over `cmd + payload`.
 
-> The reference parser implementation (`shproto.c` / `shproto.h`) ships with the manufacturer
-> documentation. In this project it lives in `components/shproto/`.
+> The packet format and the reference parser are described in the manufacturer's document
+> (see "Sources"). `components/shproto/` is a separate implementation of the same format:
+> function and constant names follow the document, the implementation (CRC, structure,
+> receive logic) differs.
 
 ### Command codes (packet level)
 

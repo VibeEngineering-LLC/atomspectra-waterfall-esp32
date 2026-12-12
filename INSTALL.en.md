@@ -10,7 +10,7 @@ Step-by-step guide: from a bare board to a working spectrum in your browser.
 
 | Component | Why |
 |---|---|
-| **ESP32-S3-DevKitC-1 N16R8** | The gateway board. It must be the S3 — you need USB OTG Host (GPIO19/20). A regular ESP32 / C3 **will not work** — they have no USB Host. 16 MB Flash + 8 MB PSRAM. [Buy on Ozon](https://ozon.ru/t/BYG7CO2) |
+| **ESP32-S3-DevKitC-1 N16R8** | The gateway board. It must be the S3 — you need USB OTG Host (GPIO19/20). A regular ESP32 / C3 **will not work** — they have no USB Host. 16 MB Flash + 8 MB PSRAM. [Espressif board guide](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s3/esp32-s3-devkitc-1/index.html) |
 | **USB-C OTG cable** | Connects the ESP32-S3 USB port (host) to the spectrometer USB port (device). The ESP32-S3-DevKitC-1 has **two USB-C connectors** — use the one labeled **"USB"** (not "UART"). |
 | **USB cable for flashing** | Connects the ESP32-S3 UART port (labeled "UART") to the PC for the first flash. |
 | **KB Radar "Atom Spectra"** | A gamma spectrometer with a USB port. Inside — FTDI FT232R (VID `0403`, PID `6001`), 600000 baud. |

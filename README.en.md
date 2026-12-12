@@ -6,6 +6,8 @@
 > **Неофициальный проект.** Не связан с компанией КБ Радар и не одобрен, не спонсирован ею.
 > Atom Spectra — обозначение его владельца; используется только для указания совместимости.
 
+> **Not a measuring instrument.** This software and devices built with it are not a verified (legally calibrated) measuring instrument. Readings are for information only and are not grounds for official compliance conclusions.
+
 [🇷🇺 Русская версия](README.md) · **🇬🇧 English**
 
 A WiFi gateway for the **KB Radar "Atom Spectra"** gamma spectrometer, built on the ESP32-S3 with USB OTG Host.
@@ -199,7 +201,7 @@ Spectrum in the industrial `RadInstrumentData` XML format (ANSI/IEEE N42.42 stan
 
 ### LSRM `.spe` (`/api/export.spe`)
 
-Spectrum in the LSRM text format (used by [SpectraVibe](https://github.com/Am6er)):
+Spectrum in the LSRM text format (used by [SpectraVibe](https://github.com/VibeEngineering-LLC/spectravibe-toolkit)):
 - `$SPEC_ID:` / `$MEAS_TIM:` (live realtime) / `$DATA:` / `$ENER_FIT:` sections
 - 8192 channels, one value per line
 - Convenient for gamma analysis in tools that read the LSRM format
@@ -207,7 +209,7 @@ Spectrum in the LSRM text format (used by [SpectraVibe](https://github.com/Am6er
 ## What you need
 
 **Hardware:**
-- **ESP32-S3-DevKitC-1 N16R8** (16 MB Flash, 8 MB PSRAM) — it must be the S3 with USB OTG ([buy on Ozon](https://ozon.ru/t/BYG7CO2))
+- **ESP32-S3-DevKitC-1 N16R8** (16 MB Flash, 8 MB PSRAM) — it must be the S3 with USB OTG ([Espressif board guide](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s3/esp32-s3-devkitc-1/index.html))
 - **USB-C OTG cable** — from the ESP32-S3 (host) to the spectrometer (device)
 - A **KB Radar "Atom Spectra"** spectrometer (with a USB port, FTDI FT232R inside)
 - A USB cable for flashing the ESP (via the UART port, not OTG)
@@ -296,7 +298,7 @@ web server to go quiet (10 minutes) — a phone merely connected to the AP (e.g.
 network reconnecting on its own) does not block the return.
 
 **"Fall back to the field access point when Wi-Fi is lost" setting** (System → Board start →
-Network, `/api/boot-config`) — **off by default** (operator decision; a missing NVS key, e.g.
+Network, `/api/boot-config`) — **off by default** (a missing NVS key, e.g.
 after an upgrade, also means off). Off, the board keeps reconnecting forever with a growing
 backoff (capped at 60 s) and never enters Field AP during operation. The safety net still
 applies either way: if Wi-Fi hasn't come up for 5 straight minutes since power-on/reboot, the

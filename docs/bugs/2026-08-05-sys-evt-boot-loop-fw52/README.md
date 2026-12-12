@@ -12,7 +12,6 @@ loop observed on a lab board after the #FW-51 CDC silent stall.
 - **No** full 16 MiB flash dump (contains NVS WiFi credentials + LittleFS user data).
 - **No** `nvs.bin` / `phy_init.bin`.
 - **No** LAN-IP / STA MAC / lab board-id / absolute host paths (sanitized for public PR).
-- Full private lab backups stay in the operator’s private lab tree only.
 
 ## Build under test
 
@@ -40,7 +39,7 @@ loop observed on a lab board after the #FW-51 CDC silent stall.
 |---|---|
 | Days before | Healthy soak on `v1.2.4`, waterfall recording, dbglog puller; **no reboot**. |
 | Morning | **#FW-51**: `usb_cdc: CDC error`, counts freeze, false-green connected (~115 h uptime). |
-| Afternoon | Operator RESET → DHCP storm; power-cycle no help. |
+| Afternoon | Manual RESET → DHCP storm; power-cycle no help. |
 | Same afternoon | Console-only serial (spectrometer off USB-host). Green LED blink = reboot loop. |
 | Capture | 60 s: many `stack overflow in task sys_evt` after GOT_IP; rare WPA/AES `LoadProhibited` (misleading `spec_cache:` TAG). |
 | Same day | Root cause: `sys_evt` stack 2304 + `#FW-50` `hooked_vprintf` (512 B format) with dbglog ON at GOT_IP. |

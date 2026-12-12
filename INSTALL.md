@@ -10,7 +10,7 @@
 
 | Компонент | Зачем |
 |---|---|
-| **ESP32-S3-DevKitC-1 N16R8** | Плата-шлюз. Именно S3 — нужен USB OTG Host (GPIO19/20). Обычный ESP32 / C3 **не подойдут** — у них нет USB Host. 16 MB Flash + 8 MB PSRAM. [Купить на Ozon](https://ozon.ru/t/BYG7CO2) |
+| **ESP32-S3-DevKitC-1 N16R8** | Плата-шлюз. Именно S3 — нужен USB OTG Host (GPIO19/20). Обычный ESP32 / C3 **не подойдут** — у них нет USB Host. 16 MB Flash + 8 MB PSRAM. [Описание платы у Espressif](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s3/esp32-s3-devkitc-1/index.html) |
 | **USB-C OTG кабель** | Соединяет USB-порт ESP32-S3 (host) с USB-портом спектрометра (device). На ESP32-S3-DevKitC-1 **два USB-C разъёма** — нужен тот, что подписан **«USB»** (не «UART»). |
 | **USB-кабель для прошивки** | Подключает UART-порт ESP32-S3 (тот, что подписан «UART») к ПК для первой прошивки. |
 | **KB Radar «Atom Spectra»** | Гамма-спектрометр с USB-портом. Внутри — FTDI FT232R (VID `0403`, PID `6001`), 600000 бод. |
