@@ -631,9 +631,8 @@ after `clear`, a reboot on an empty directory, or an NVS erase the numbering res
 new segment gets the name of an already-collected one. The `wf-recorder` client ≤ v0.2
 identified segments by the (name, size) pair — with a fixed interval all full segments weigh
 the same, so a new segment was mistaken for an already-stitched one: the delete
-acknowledgement was sent **without writing the data**. A real user lost 66 segments
-(~13 h of measurements) this way — analysis in
-[wf-recorder#1](https://github.com/VibeEngineering-LLC/wf-recorder/issues/1).
+acknowledgement was sent **without writing the data**, and the segments were lost for good.
+Analysis: [wf-recorder#1](https://github.com/VibeEngineering-LLC/wf-recorder/issues/1).
 
 Fixed on both sides: firmware `v1.2.9` exposes `seg_seq` and `started_at` from the file
 header in the listing; client `v0.3.0+` identifies segments by the SHA-256 of the body and
