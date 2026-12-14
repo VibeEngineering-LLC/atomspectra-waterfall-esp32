@@ -134,4 +134,4 @@ static inline bool wf_row_is_current(uint32_t row_epoch, uint32_t cur_epoch)
 }
 
 /* fixed buffer size for /api/waterfall/status JSON response */
-#define WF_STATUS_BUF 768
+#define WF_STATUS_BUF 1024

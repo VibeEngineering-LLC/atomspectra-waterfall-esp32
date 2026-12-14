@@ -1,6 +1,6 @@
     idf_component_register(
-    SRCS "main.c" "spectrum_gz.c" "usb_host_cdc.c" "wifi_manager.c" "web_server.c" "web_util.c" "spectrum.c" "spectrum_t1.c" "tcp_bridge.c" "spectrogram.c" "web_waterfall.c" "boot_config.c" "wf_offload.c" "wf_seg_delete.c" "monitor.c" "net_time.c" "http_io_gate.c" "spectrum_http_cache.c" "debug_log_ring.c" "hist_drop_diag.c" "flash_quiet.c" "spectrum_hist_stage.c" "backup_plan.c" "ota_github_client.c" "ota_busy.c" "task_load_sampler.c" "cmdlog_glue.c"
-    INCLUDE_DIRS "."
+    SRCS "main.c" "spectrum_gz.c" "usb_host_cdc.c" "wifi_manager.c" "web_server.c" "web_util.c" "spectrum.c" "spectrum_t1.c" "tcp_bridge.c" "spectrogram.c" "wf_v7_sdk.c" "wf_v7_store.c" "web_waterfall.c" "boot_config.c" "wf_offload.c" "wf_seg_delete.c" "monitor.c" "net_time.c" "http_io_gate.c" "spectrum_http_cache.c" "debug_log_ring.c" "hist_drop_diag.c" "flash_quiet.c" "spectrum_hist_stage.c" "backup_plan.c" "ota_github_client.c" "ota_busy.c" "task_load_sampler.c" "cmdlog_glue.c"
+    INCLUDE_DIRS "." "vendor/aswf7"
     REQUIRES usb_host_cdc_acm esp_wifi esp_http_server nvs_flash esp_event esp_timer littlefs shproto json mdns esp_http_client mbedtls esp_app_format app_update
     EMBED_FILES "${PROJECT_DIR}/web/index.html" "${PROJECT_DIR}/web/setup.html" "${PROJECT_DIR}/web/waterfall.html" "${PROJECT_DIR}/web/saved.html" "${PROJECT_DIR}/web/system.html" "${PROJECT_DIR}/web/service.html" "${PROJECT_DIR}/web/monitor.html" "${PROJECT_DIR}/web/common-time.js" "${PROJECT_DIR}/web/captive.html"
 )
@@ -15,4 +15,9 @@ target_compile_options(${COMPONENT_LIB} PRIVATE -Werror=frame-larger-than=3584)
 # 1.2.39-t1: журнал команд к прибору (только при AWF_CMDLOG в окружении сборки; без него cmdlog_glue.h даёт заглушки)
 if(DEFINED ENV{AWF_CMDLOG})
     target_compile_definitions(${COMPONENT_LIB} PRIVATE AWF_CMDLOG=1)
+endif()
+
+# Optional test-build segment limit in bytes; default1MiB.
+if(DEFINED WF_SEG_MAX_BYTES)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE WF_SEG_MAX_BYTES=${WF_SEG_MAX_BYTES})
 endif()

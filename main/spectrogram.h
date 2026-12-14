@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <time.h>
+#include "wf_v7_store.h"
 #include "dose_api.h"       // #DOSE-A: spec_dose_t + прототипы живой МД
 
 // Водопад (спектрограмма): каждая строка — дельта накопительного спектра за
@@ -72,6 +73,8 @@
 #define WF_BASELINE_BYTES     (WF_CHANNELS * 4)             // = 32768, baseline секция (uint32 LE)
 
 typedef struct {
+    uint64_t write_last_us, write_mean_us, write_max_us;
+    uint32_t write_errors, fsync_errors, unclosed_at_start;
     bool     recording;
     bool     persist;        // писать строки во флэш
     bool     flash_full;     // #REC-11-A1: кольцо активно (старые сегменты затираются)
@@ -266,6 +269,7 @@ typedef struct {
     uint32_t g1;
     bool     finalized;
     bool     valid;
+    uint8_t  format;     //7 ASW7; older segments retain their original format
     uint8_t  clean;      // ASWF v6: WF6_CLEAN_* (0 null, 1 true, 2 false)
     uint8_t  fin_err;    // маска ошибок финализации (имеет смысл при clean != null)
 } wf_seg_reg_t;
