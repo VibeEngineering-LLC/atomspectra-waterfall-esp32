@@ -599,7 +599,8 @@ static uint32_t flash_free_bytes(void)
 {
     size_t total = 0, used = 0;
     if (esp_littlefs_info("storage", &total, &used) != ESP_OK) return 0;
-    return (uint32_t)wf_v7_effective_free(total, used, s_seg_fp ? s_v7.end : 0);
+    /* No credit for the open segment: after per-row fsync LittleFS counts it once. */
+    return (uint32_t)wf_v7_effective_free(total, used, 0);
 }
 
 // ----------------------------------------------------------------------------
@@ -2213,7 +2214,8 @@ bool spectrogram_offload_claim(uint32_t *idx_out, char *name_out, size_t name_ca
             char p[80];
             seg_path(p, sizeof(p), oldest);
             struct stat sb;
-            if (stat(p, &sb) == 0 && (long)sb.st_size > WF_SEG_HEADER) {
+            /* ASWF 7 rows are compressed: a valid segment may be shorter than the v6 header. */
+            if (stat(p, &sb) == 0 && sb.st_size > 0) {
                 s_seg_pinned = oldest;
                 if (idx_out)  *idx_out  = oldest;
                 if (name_out) snprintf(name_out, name_cap, "seg_%05" PRIu32 ".aswf", oldest);
