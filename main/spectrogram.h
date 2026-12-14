@@ -74,6 +74,7 @@
 
 typedef struct {
     uint64_t write_last_us, write_mean_us, write_max_us;
+    uint64_t phase_us[5], phase_max_us[5]; /* rotate, room, open, append, sync */
     uint32_t write_errors, fsync_errors, unclosed_at_start;
     bool     recording;
     bool     persist;        // писать строки во флэш

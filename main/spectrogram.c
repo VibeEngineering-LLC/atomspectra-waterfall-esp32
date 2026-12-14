@@ -1082,6 +1082,10 @@ static void seg_reconcile(void)
             if (!f) continue;
             seg_scan_t scan = seg_scan(f, idx, (uint32_t)sb.st_size);
             fclose(f);
+            if (scan.format == 7 && scan.clean != WF6_CLEAN_TRUE && wf_v7_recover_file(path) &&
+                stat(path, &sb) == 0 && (f = fopen(path, "rb"))) { /* rescan the recovered file */
+                scan = seg_scan(f, idx, (uint32_t)sb.st_size); fclose(f);
+            }
             if (scan.format == 7 && scan.clean != WF6_CLEAN_TRUE) unclosed++;
             else if ((scan.format == 6 && scan.clean == WF6_CLEAN_FALSE) || !scan.format) unclosed++;
             flash_max_seq = wf_seg_seq_fold_max(flash_max_seq, scan.seq);
@@ -1213,6 +1217,7 @@ static bool seg_write_row(const uint8_t *row, uint16_t dur, float temp, const wf
     (void)temp; /* Unsupported metadata remains in the live RAM/export path. */
     FSLOCK();
     if (!wf_row_is_current(row_epoch, s_wf_epoch)) { FSUNLOCK(); return true; }
+    int64_t ph[4] = { esp_timer_get_time() };
     bool rotate = s_seg_fp && (wf6_must_close(&s_v6, s_seg_rows, g) ||
                   s_seg_rec_session != s_v6.rec_session ||
                   wf_v7_rotate_before(&s_v7, WF_ROW_BYTES, WF_SEG_MAX_BYTES));
@@ -1226,7 +1231,9 @@ static bool seg_write_row(const uint8_t *row, uint16_t dur, float temp, const wf
         (void)seg_finalize(); /* Failed closure is preserved; next row uses a new file. */
         wait_after_seg_close();
     }
+    ph[1] = esp_timer_get_time();
     make_room(WF_ROW_BYTES + 512u + WF_FLASH_RESERVE);
+    ph[2] = esp_timer_get_time();
     if (!wf_row_is_current(row_epoch, s_wf_epoch)) { FSUNLOCK(); return true; }
     if (!s_seg_fp && wf_open_may_try(&s_open_backoff, esp_timer_get_time())) {
         s_open_row_seq = g;
@@ -1242,13 +1249,19 @@ static bool seg_write_row(const uint8_t *row, uint16_t dur, float temp, const wf
         .session = s_v6.rec_session, .seq = g, .code = 2,
         .payload = row, .payload_len = WF_ROW_BYTES
     };
-    int64_t started = esp_timer_get_time();
+    ph[3] = esp_timer_get_time();
+    int64_t started = ph[3];
     int rc = wf_v7_append_sync(&s_v7, &r, s_row_pack, WF_V7_WORK_BYTES);
     uint64_t elapsed = (uint64_t)(esp_timer_get_time() - started);
     LOCK();
     s_write_samples++;
     s_write_us_total += elapsed;
     s_status.write_last_us = elapsed;
+    const uint64_t phase[5] = { ph[1] - ph[0], ph[2] - ph[1], ph[3] - ph[2], wf_v7_append_us, wf_v7_sync_us };
+    for (int i = 0; i < 5; i++) {
+        s_status.phase_us[i] = phase[i];
+        if (phase[i] > s_status.phase_max_us[i]) s_status.phase_max_us[i] = phase[i];
+    }
     s_status.write_mean_us = s_write_us_total / s_write_samples;
     if (elapsed > s_status.write_max_us) s_status.write_max_us = elapsed;
     if (rc) s_status.write_errors++;

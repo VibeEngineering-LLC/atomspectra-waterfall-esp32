@@ -24,10 +24,28 @@ extern "C" {
 #define ASWF7_BLOCK_ROWS  256
 #define ASWF7_WORK_SIZE   33024
 #define ASWF7_MASK_HEAD 15u
-#define ASWF7_MASK_APPEND 31u /* Proposal: old readers reject this mask. */
+#define ASWF7_MASK_APPEND 31u /* Checkpoints follow rows, old readers reject this mask. */
 
 /* Return zero only after durable synchronization succeeds. */
 typedef int (*aswf7_sync_fn)(FILE *stream, void *context);
+
+/* Called only for a proven partial tail during explicit recovery.
+ * Truncate this same binary stream to length, return zero on success. */
+typedef int (*aswf7_truncate_fn)(FILE *stream, uint64_t length, void *context);
+
+/* The caller retains this state for the lifetime of a cold-opened writer.
+ * The ordinary create API does not allocate or require this buffer. */
+#ifndef ASWF7_STATE_CAP
+#define ASWF7_STATE_CAP 4096u
+#endif
+#if ASWF7_STATE_CAP < 88 || ASWF7_STATE_CAP > 4194304
+#error Invalid ASWF7_STATE_CAP
+#endif
+typedef struct {
+    uint8_t image[ASWF7_STATE_CAP];
+    uint32_t intervals, sensors, body_size;
+    int segment;
+} aswf7_resume_state;
 
 /* ---- CRC ---- */
 uint32_t aswf7_crc32_sw(uint32_t crc, const void *ptr, size_t len);
@@ -55,6 +73,15 @@ typedef struct {
     int       reopened_closed;
     int       broken;
     uint32_t  checkpoints;
+    /* Mask 15: last full two-interval block snapshot, never the closing STA7. */
+    uint64_t  base_block;
+    uint8_t   base_intervals[24];
+    /* Populated only by aswf7_resume / aswf7_recover. */
+    aswf7_resume_state *history;
+    aswf7_truncate_fn truncate_tail;
+    uint64_t tail_bytes;
+    int needs_checkpoint;
+    int input_only;
 } aswf7_writer;
 
 typedef struct {
@@ -71,7 +98,7 @@ typedef struct {
  * channels, no sensors/extensions, and a fresh record_id for mask31.
  * Payload is already encoded (0/1/2/4/G64); no encoder is provided.
  * Stream must be empty, seekable, readable/writable binary, exclusively owned.
- * No locking. Caller must open/create it safely; C99 has no exclusive fopen.
+ * Use w+b or r+b, never append mode (a+b). No locking. Caller must open/create it safely; C99 has no exclusive fopen.
  * Ownership transfers only on success. On any error caller closes stream;
  * an I/O/sync failure may leave a partial file which must be discarded.
  * sync is mandatory; fflush alone is not a durability guarantee.
@@ -86,11 +113,16 @@ int aswf7_create(aswf7_writer *w, FILE *stream, const uint8_t *json,
 int aswf7_create_native(aswf7_writer *w, FILE *stream, uint32_t channels,
                         uint32_t mask, const uint8_t record_id[16],
                         aswf7_sync_fn sync, void *sync_context);
-/* work is caller-owned and separate from payload. ASWF7_WORK_SIZE always fits.
- * Exact need: payload_len+48, plus32 at each block start, plus76 (88 after
- * sequence wrap) at noninitial block starts. Insufficient capacity is rejected
+/* work is caller-owned and separate from payload. ASWF7_WORK_SIZE fits the original
+ * 8192-channel native writer. After cold open scratch.bytes or 80 bytes suffice.
+ * Single-write capacity: payload_len+48, plus32 at each block start, plus76 (88 after
+ * sequence wrap) at noninitial block starts. For a cold-opened writer that
+ * state occupies 64 + history->body_size bytes instead. Insufficient capacity is rejected
  * before mutation. */
 int aswf7_append(aswf7_writer *w, const aswf7_row *row, uint8_t *work, size_t work_cap);
+/* Optional row-level durability between checkpoints. Does not publish CKP7.
+ * On failure the writer is unusable, just as on a failed checkpoint. */
+int aswf7_sync(aswf7_writer *w);
 int aswf7_close(aswf7_writer *w);
 void aswf7_abort(aswf7_writer *w);
 /* Mask31 only: SAME successfully closed writer, nonempty recording.
@@ -98,6 +130,13 @@ void aswf7_abort(aswf7_writer *w);
  * Not an importer/recovery API or authentication. No truncated tail allowed.
  * Stream ownership transfers only on success; caller closes on failure. */
 int aswf7_continue_closed(aswf7_writer *w, FILE *stream);
+
+/* Implementation helpers shared with the optional cold-open module. */
+#define ASWF7_FNV_INIT UINT64_C(14695981039346656037)
+uint64_t aswf7_fingerprint(uint64_t value, const uint8_t *p, size_t len);
+int aswf7_track(aswf7_resume_state *state, uint32_t session, uint32_t seq, int commit);
+size_t aswf7_snapshot(const aswf7_writer *w, uint64_t generation, uint64_t end);
+void aswf7_slot(const aswf7_writer *w, uint64_t generation, int closed, uint8_t *out);
 
 /* Implementation helpers, exposed for the deterministic format checks. */
 void     aswf7_put_u16(uint8_t *p, uint16_t v);
@@ -110,6 +149,37 @@ int      aswf7_read_block(FILE *f, uint64_t data_start, uint64_t addr, uint64_t 
 int      aswf7_find_block(FILE *f, uint64_t data_start, uint64_t addr, uint64_t number, uint64_t target, uint64_t upper, uint64_t *out_addr);
 int      aswf7_make_block(FILE *f, uint64_t data_start, uint64_t number, uint64_t prev, uint64_t upper, uint8_t *out);
 size_t   aswf7_make_state(uint8_t *out, uint32_t hdr_crc, uint64_t generation, uint64_t count, uint64_t end, uint64_t last_block, uint32_t session, uint32_t first_seq, uint32_t last_seq);
+/* Number of encoded bytes consumed by one group, zero on error.
+ * Shared by the contiguous writer and the paged file scanner. */
+static inline unsigned aswf7_g64_group(const uint8_t *p, unsigned len, unsigned m) {
+    unsigned pos = 0;
+    if (pos >= len) return 0;
+    unsigned d = p[pos++];
+    if (!d) return 1;
+    if (d <= 32 && !(d & (d - 1))) {
+        unsigned bits = m * d;
+        unsigned bytes = (bits + 7) / 8;
+        if (bytes > len - pos) return 0;
+        pos += bytes;
+        if ((bits & 7) && (p[pos - 1] >> (bits & 7))) return 0;
+    } else {
+        if (d <= 128 || d > 128 + m) return 0;
+        int last = -1;
+        for (unsigned j = 128; j < d; ++j) {
+            if (pos >= len) return 0;
+            unsigned v = p[pos++];
+            int ix = v & 63;
+            if (ix <= last || ix >= (int)m) return 0;
+            last = ix;
+            if (v >= 192) {
+                if (len - pos < 4 || aswf7_get_u32(p + pos) < 4) return 0;
+                pos += 4;
+            }
+        }
+    }
+    return pos;
+}
+
 /* Validate pre-encoded single-grid payloads. */
 static inline int aswf7_valid_row(const aswf7_row *r, uint32_t channels) {
     if (!r || r->payload_len > 4u * channels || (r->payload_len && !r->payload)) return 0;
@@ -117,35 +187,14 @@ static inline int aswf7_valid_row(const aswf7_row *r, uint32_t channels) {
     uint32_t len = r->payload_len;
     if (r->code == 0 || r->code == 1 || r->code == 2 || r->code == 4)
         return len == r->code * channels;
-    if (r->code != 64) return 0;
+    if (r->code != 64 || !len) return 0;
     uint32_t pos = 0;
     while (channels) {
         unsigned m = channels < 64 ? channels : 64;
         channels -= m;
-        if (pos >= len) return 0;
-        unsigned d = p[pos++];
-        if (!d) continue;
-        if (d <= 32 && !(d & (d - 1))) {
-            unsigned bits = m * d;
-            unsigned bytes = (bits + 7) / 8;
-            if (bytes > len - pos) return 0;
-            pos += bytes;
-            if ((bits & 7) && (p[pos - 1] >> (bits & 7))) return 0;
-        } else {
-            if (d <= 128 || d > 128 + m) return 0;
-            int last = -1;
-            for (unsigned j = 128; j < d; ++j) {
-                if (pos >= len) return 0;
-                unsigned v = p[pos++];
-                int ix = v & 63;
-                if (ix <= last || ix >= (int)m) return 0;
-                last = ix;
-                if (v >= 192) {
-                    if (len - pos < 4 || aswf7_get_u32(p + pos) < 4) return 0;
-                    pos += 4;
-                }
-            }
-        }
+        unsigned used = aswf7_g64_group(p + pos, len - pos, m);
+        if (!used) return 0;
+        pos += used;
     }
     return pos == len;
 }

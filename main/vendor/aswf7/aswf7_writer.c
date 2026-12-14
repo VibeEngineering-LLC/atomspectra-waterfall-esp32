@@ -67,8 +67,7 @@ uint64_t aswf7_get_u64(const uint8_t *p)
 
 /* In-memory FNV-1a over the exact stream written by this process.
  * Deliberately independent of the embedded CRCs. Not authentication. */
-#define FNV_INIT UINT64_C(14695981039346656037)
-static uint64_t fingerprint(uint64_t value, const uint8_t *p, size_t len)
+uint64_t aswf7_fingerprint(uint64_t value, const uint8_t *p, size_t len)
 {
     while (len--) value = (value ^ *p++) * UINT64_C(1099511628211);
     return value;
@@ -214,6 +213,113 @@ size_t aswf7_make_state(uint8_t *out, uint32_t hdr_crc, uint64_t generation, uin
     return L;
 }
 
+/* Keep sorted, disjoint inclusive ranges directly in their wire layout.
+ * The sensor dictionary follows them. A dry run lets a caller retry a bad
+ * row without changing either the state or an interrupted recording. */
+int aswf7_track(aswf7_resume_state *s, uint32_t session, uint32_t seq, int commit)
+{
+    uint8_t *p = s->image + 60;
+    uint32_t i = 0;
+    for (; i < s->intervals; ++i, p += 12) {
+        uint32_t id = aswf7_get_u32(p);
+        if (id > session || (id == session && aswf7_get_u32(p + 4) > seq)) break;
+        if (id == session && seq <= aswf7_get_u32(p + 8)) return ASWF7_E_FORMAT;
+    }
+    int left = i && seq && aswf7_get_u32(p - 12) == session &&
+               aswf7_get_u32(p - 4) == seq - 1;
+    int right = i < s->intervals && seq != UINT32_MAX && aswf7_get_u32(p) == session &&
+                aswf7_get_u32(p + 4) == seq + 1;
+    if (!left && !right && (s->intervals == 65536 || s->body_size > ASWF7_STATE_CAP - 76))
+        return ASWF7_E_UNSUPPORTED;
+    if (!commit) return ASWF7_OK;
+    size_t rest = s->body_size - 12u*i;
+    if (left && right) {
+        aswf7_put_u32(p - 4, aswf7_get_u32(p + 8));
+        memmove(p, p + 12, rest - 12);
+        --s->intervals;
+        s->body_size -= 12;
+    } else if (left) {
+        aswf7_put_u32(p - 4, seq);
+    } else if (right) {
+        aswf7_put_u32(p + 4, seq);
+    } else {
+        memmove(p + 12, p, rest);
+        aswf7_put_u32(p, session);
+        aswf7_put_u32(p + 4, seq);
+        aswf7_put_u32(p + 8, seq);
+        ++s->intervals;
+        s->body_size += 12;
+    }
+    return ASWF7_OK;
+}
+
+size_t aswf7_snapshot(const aswf7_writer *w, uint64_t generation, uint64_t end)
+{
+    aswf7_resume_state *s = w->history;
+    uint8_t *out = s->image;
+    uint32_t len = 64 + s->body_size;
+    memcpy(out, "STA7", 4);
+    aswf7_put_u32(out + 4, len);
+    aswf7_put_u32(out + 8, w->hdr_crc);
+    aswf7_put_u64(out + 12, generation);
+    aswf7_put_u64(out + 20, w->count);
+    aswf7_put_u64(out + 28, end);
+    aswf7_put_u64(out + 36, w->last_block);
+    aswf7_put_u32(out + 44, w->session);
+    aswf7_put_u32(out + 48, w->last_seq);
+    aswf7_put_u32(out + 52, s->intervals);
+    aswf7_put_u32(out + 56, s->sensors);
+    aswf7_put_u32(out + len - 4, ASWF7_CRC32(0, out, len - 4));
+    return len;
+}
+
+void aswf7_slot(const aswf7_writer *w, uint64_t generation, int closed, uint8_t *out)
+{
+    memcpy(out, "CKP7", 4);
+    aswf7_put_u32(out + 4, (uint32_t)closed);
+    aswf7_put_u64(out + 8, generation);
+    aswf7_put_u64(out + 16, w->count);
+    aswf7_put_u64(out + 24, w->end);
+    aswf7_put_u64(out + 32, w->last_block);
+    aswf7_put_u32(out + 40, w->hdr_crc);
+    aswf7_put_u32(out + 44, ASWF7_CRC32(0, out, 44));
+}
+
+/* A native segment has at most two sequence intervals. A 12-byte body
+ * cannot save the 20-byte DIF7 overhead. Only two wrapped (24-byte)
+ * bodies can do so. The full image is already in the caller's buffer. */
+static size_t block_state(aswf7_writer *w, uint8_t *out, uint64_t block)
+{
+    size_t len = aswf7_make_state(out, w->hdr_crc, block, w->count, w->end,
+                                  w->last_block, w->session, w->first_seq, w->last_seq);
+    if (w->mask != ASWF7_MASK_HEAD || len != 88) return len;
+
+    uint8_t *body = out + 60;
+    if (w->base_block) {
+        size_t left = 0, right = 0;
+        while (left < 24 && body[left] == w->base_intervals[left]) ++left;
+        while (right < 24 - left && body[23-right] == w->base_intervals[23-right]) ++right;
+        if (left + right > 20) {
+            size_t middle = 24 - left - right;
+            /* Keep the CRC of the reconstructed STA7 ahead of the DIF7 CRC. */
+            uint32_t full_crc = aswf7_get_u32(out + 84);
+            memmove(out + 76, body + left, middle);
+            len = 84 + middle;
+            memcpy(out, "DIF7", 4);
+            aswf7_put_u32(out + 4, (uint32_t)len);
+            aswf7_put_u64(out + 60, w->base_block);
+            aswf7_put_u32(out + 68, (uint32_t)left);
+            aswf7_put_u32(out + 72, (uint32_t)right);
+            aswf7_put_u32(out + len - 8, full_crc);
+            aswf7_put_u32(out + len - 4, ASWF7_CRC32(0, out, len - 4));
+            return len;
+        }
+    }
+    w->base_block = w->end;
+    memcpy(w->base_intervals, body, sizeof w->base_intervals);
+    return len;
+}
+
 /* ---------- create ---------- */
 
 int aswf7_create(aswf7_writer *w, FILE *f,
@@ -263,14 +369,7 @@ int aswf7_create(aswf7_writer *w, FILE *f,
     w->end        = D;
 
     uint8_t ckp[48];
-    ckp[0] = 'C'; ckp[1] = 'K'; ckp[2] = 'P'; ckp[3] = '7';
-    aswf7_put_u32(ckp + 4,  0u);   /* state open */
-    aswf7_put_u64(ckp + 8,  0u);   /* g */
-    aswf7_put_u64(ckp + 16, 0u);   /* R */
-    aswf7_put_u64(ckp + 24, D);    /* E */
-    aswf7_put_u64(ckp + 32, 0u);   /* last */
-    aswf7_put_u32(ckp + 40, h);    /* H */
-    aswf7_put_u32(ckp + 44, ASWF7_CRC32(0, ckp, 44));
+    aswf7_slot(w, 0, 0, ckp);
 
     if (fwrite(ckp, 1, 48, f) != 48) { return ASWF7_E_IO; }
 
@@ -281,10 +380,10 @@ int aswf7_create(aswf7_writer *w, FILE *f,
     if (fflush(f) != 0) { return ASWF7_E_IO; }
     if (sync(f, sync_context) != 0) { return ASWF7_E_SYNC; }
 
-    w->fingerprint = fingerprint(FNV_INIT, prefix, sizeof prefix);
-    w->fingerprint = fingerprint(w->fingerprint, json, json_len);
-    w->fingerprint = fingerprint(w->fingerprint, ckp, sizeof ckp);
-    w->fingerprint = fingerprint(w->fingerprint, zeros, sizeof zeros);
+    w->fingerprint = aswf7_fingerprint(ASWF7_FNV_INIT, prefix, sizeof prefix);
+    w->fingerprint = aswf7_fingerprint(w->fingerprint, json, json_len);
+    w->fingerprint = aswf7_fingerprint(w->fingerprint, ckp, sizeof ckp);
+    w->fingerprint = aswf7_fingerprint(w->fingerprint, zeros, sizeof zeros);
     w->f = f;
     return ASWF7_OK;
 }
@@ -325,11 +424,11 @@ int aswf7_continue_closed(aswf7_writer *w, FILE *f)
     if ((uint64_t)size != w->closed_size) { rc = ASWF7_E_FORMAT; goto failed; }
     if (fseek(f, 0, SEEK_SET) != 0) goto failed;
     uint8_t buf[512];
-    uint64_t hash = FNV_INIT;
+    uint64_t hash = ASWF7_FNV_INIT;
     for (uint64_t left = w->closed_size; left; ) {
         size_t n = left < sizeof buf ? (size_t)left : sizeof buf;
         if (fread(buf, 1, n, f) != n) goto failed;
-        hash = fingerprint(hash, buf, n);
+        hash = aswf7_fingerprint(hash, buf, n);
         left -= n;
     }
     if (hash != w->fingerprint) { rc = ASWF7_E_CRC; goto failed; }
@@ -343,39 +442,44 @@ failed:
 
 /* ---------- checkpoint ---------- */
 
-static int aswf7_checkpoint(aswf7_writer *w, uint32_t sta_len)
+int aswf7_sync(aswf7_writer *w)
 {
     if (!w || !w->f) return ASWF7_E_ARG;
-
-    int state = sta_len != 0;
-
-    if (fflush(w->f) != 0) { w->broken = 1; return ASWF7_E_IO; }
+    if (w->broken) return ASWF7_E_BROKEN;
+    /* continue_closed just verified the image with fread. There are no
+     * pending writes, and C99 does not permit fflush after input. */
+    if (w->reopened_closed) return ASWF7_OK;
+    if (!w->input_only && fflush(w->f) != 0) { w->broken = 1; return ASWF7_E_IO; }
     if (w->sync(w->f, w->sync_context) != 0) { w->broken = 1; return ASWF7_E_SYNC; }
+    return ASWF7_OK;
+}
 
-
+static int aswf7_checkpoint(aswf7_writer *w, uint32_t sta_len)
+{
+    int rc = aswf7_sync(w);
+    if (rc != ASWF7_OK) return rc;
+    int state = sta_len != 0;
     w->generation += 1;
     /* CKPA: open CKP7 sits at E (rows continue after it); closed CKP7 follows STA7 at E. */
     uint64_t addr = w->mask == ASWF7_MASK_APPEND ? w->end + sta_len
                     : w->data_start - 96u + (w->generation % 2u) * 48u;
 
     uint8_t ckp[48];
-    ckp[0] = 'C'; ckp[1] = 'K'; ckp[2] = 'P'; ckp[3] = '7';
-    aswf7_put_u32(ckp + 4,  (uint32_t)state);
-    aswf7_put_u64(ckp + 8,  w->generation);
-    aswf7_put_u64(ckp + 16, w->count);
-    aswf7_put_u64(ckp + 24, w->end);
-    aswf7_put_u64(ckp + 32, w->last_block);
-    aswf7_put_u32(ckp + 40, w->hdr_crc);
-    aswf7_put_u32(ckp + 44, ASWF7_CRC32(0, ckp, 44));
+    aswf7_slot(w, w->generation, state, ckp);
 
     if (fseek(w->f, (long)addr, SEEK_SET) != 0) { w->broken = 1; return ASWF7_E_IO; }
     if (fwrite(ckp, 1, 48, w->f) != 48)        { w->broken = 1; return ASWF7_E_IO; }
-    if (fflush(w->f) != 0)                     { w->broken = 1; return ASWF7_E_IO; }
-    if (w->sync(w->f, w->sync_context) != 0)              { w->broken = 1; return ASWF7_E_SYNC; }
-
+    w->input_only = 0;
+    rc = aswf7_sync(w);
+    if (rc != ASWF7_OK) return rc;
+    /* An append-mode stream can silently ignore SEEK_SET on writes. */
+    if (w->mask == ASWF7_MASK_HEAD && ftell(w->f) != (long)(addr + 48u)) {
+        w->broken = 1;
+        return ASWF7_E_IO;
+    }
 
     if (w->mask == ASWF7_MASK_APPEND) {
-        w->fingerprint = fingerprint(w->fingerprint, ckp, sizeof ckp);
+        w->fingerprint = aswf7_fingerprint(w->fingerprint, ckp, sizeof ckp);
         if (!state) w->end += 48u;
     }
     w->durable_count = w->count;
@@ -383,7 +487,42 @@ static int aswf7_checkpoint(aswf7_writer *w, uint32_t sta_len)
     return ASWF7_OK;
 }
 
+/* Deferred until all checks on the first new row have passed, or close.
+ * Never remove an accepted row, a previous close, or a complete slot. */
+static int repair_tail(aswf7_writer *w)
+{
+    if (w->tail_bytes) {
+        if (fseek(w->f, 0, SEEK_END) || ftell(w->f) != (long)(w->end + w->tail_bytes) ||
+            w->truncate_tail(w->f, w->end, w->sync_context) ||
+            fseek(w->f, 0, SEEK_END) || ftell(w->f) != (long)w->end) {
+            w->broken = 1;
+            return ASWF7_E_IO;
+        }
+        w->tail_bytes = 0;
+        if (w->sync(w->f, w->sync_context)) {
+            w->broken = 1;
+            return ASWF7_E_SYNC;
+        }
+    }
+    if (w->needs_checkpoint) {
+        int rc = aswf7_checkpoint(w, 0);
+        if (rc != ASWF7_OK) return rc;
+        w->needs_checkpoint = 0;
+    }
+    return ASWF7_OK;
+}
+
 /* ---------- append ---------- */
+
+static int write_part(aswf7_writer *w, const uint8_t *p, size_t n)
+{
+    if (fwrite(p, 1, n, w->f) != n) {
+        w->broken = 1;
+        return 0;
+    }
+    w->fingerprint = aswf7_fingerprint(w->fingerprint, p, n);
+    return 1;
+}
 
 int aswf7_append(aswf7_writer *w, const aswf7_row *row,
                  uint8_t *work, size_t work_cap)
@@ -391,21 +530,34 @@ int aswf7_append(aswf7_writer *w, const aswf7_row *row,
     if (!w || !w->f) return ASWF7_E_ARG;
     if (w->broken)   return ASWF7_E_BROKEN;
 
-    if (w->count >= (UINT64_C(1) << 32) || w->generation >= INT64_MAX - 1) return ASWF7_E_UNSUPPORTED;
+    int segment = !w->history || w->history->segment;
+    if ((segment && w->count >= (UINT64_C(1) << 32)) ||
+        w->generation >= (uint64_t)INT64_MAX - 1 - w->needs_checkpoint) return ASWF7_E_UNSUPPORTED;
 
     /* --- validation (no file mutation) --- */
     if (!work || !aswf7_valid_row(row, w->channels)) return ASWF7_E_ARG;
     size_t required = 48u + row->payload_len;
     if (w->count % ASWF7_BLOCK_ROWS == 0) {
         required += 32u;
-        if (w->count) required += w->first_seq <= w->last_seq ? 76u : 88u;
+        if (w->count) required += w->history ? 64 + w->history->body_size :
+                                   (w->first_seq <= w->last_seq ? 76u : 88u);
     }
-    if (work_cap < required) return ASWF7_E_ARG;
-
+    /* Cold writers already own the snapshot and the encoded payload.
+     * With only 80 bytes of work, emit those spans directly after all
+     * validation. Keep the original single-write path when it fits. */
+    int split = work_cap < required;
+    if (split && (!w->history || work_cap < 80u)) return ASWF7_E_ARG;
     if (w->count > 0) {
-        if (row->session != w->session) return ASWF7_E_ARG;
-        if (row->seq != w->last_seq + 1u) return ASWF7_E_ARG;
+        if (segment && (row->session != w->session || row->seq != w->last_seq + 1u))
+            return ASWF7_E_ARG;
     }
+    if (w->history) {
+        int rc = aswf7_track(w->history, row->session, row->seq, 0);
+        if (rc != ASWF7_OK) return rc == ASWF7_E_FORMAT ? ASWF7_E_ARG : rc;
+    }
+    uint64_t old_end = w->end + (w->needs_checkpoint ? 48u : 0u);
+    size_t reserve = w->history ? w->history->body_size + 172u : 248u;
+    if (old_end > (uint64_t)LONG_MAX - required - reserve) return ASWF7_E_UNSUPPORTED;
 
     /* --- build piece in work --- */
     uint32_t P = row->payload_len;
@@ -413,22 +565,28 @@ int aswf7_append(aswf7_writer *w, const aswf7_row *row,
     uint32_t piece_len = 0;
     uint8_t *wp = work;
     int had_block = 0;
+    size_t snapshot_size = 0;
 
     if (w->count % ASWF7_BLOCK_ROWS == 0) {
         uint64_t b = w->count / ASWF7_BLOCK_ROWS;
         int rc = aswf7_make_block(w->f, w->data_start, b,
                                   w->last_block, w->end, wp);
-        if (rc != ASWF7_OK) return rc;
+        if (rc != ASWF7_OK) { w->broken = 1; return rc; }
         piece_len += 32u;
         wp += 32;
         had_block = 1;
 
         if (b > 0) {
-            size_t sl = aswf7_make_state(wp, w->hdr_crc, b, w->count, w->end,
-                                         w->last_block, w->session,
-                                         w->first_seq, w->last_seq);
+            size_t sl;
+            if (w->history) {
+                sl = aswf7_snapshot(w, b, old_end);
+                if (split) snapshot_size = sl;
+                else memcpy(wp, w->history->image, sl);
+            } else {
+                sl = block_state(w, wp, b);
+            }
             piece_len += (uint32_t)sl;
-            wp += sl;
+            if (!split) wp += sl;
         }
     }
 
@@ -443,27 +601,44 @@ int aswf7_append(aswf7_writer *w, const aswf7_row *row,
     wp[40] = row->code;
     wp[41] = 0;
     aswf7_put_u16(wp + 42, 0u);
-    if (P > 0) memcpy(wp + 44, row->payload, P);
-    aswf7_put_u32(wp + S - 4, ASWF7_CRC32(0, wp, S - 4));
+    if (split) {
+        uint32_t crc = ASWF7_CRC32(0, wp, 44);
+        aswf7_put_u32(wp + 44, ASWF7_CRC32(crc, row->payload, P));
+    } else {
+        if (P > 0) memcpy(wp + 44, row->payload, P);
+        aswf7_put_u32(wp + S - 4, ASWF7_CRC32(0, wp, S - 4));
+    }
     piece_len += S;
 
     /* --- write --- */
-    uint64_t old_end = w->end;
-    if (old_end > (uint64_t)LONG_MAX - piece_len - 248u) return ASWF7_E_UNSUPPORTED;
+    int repair = repair_tail(w);
+    if (repair != ASWF7_OK) return repair;
     if (fseek(w->f, (long)old_end, SEEK_SET) != 0) { w->broken = 1; return ASWF7_E_IO; }
-    if (fwrite(work, 1, piece_len, w->f) != piece_len) { w->broken = 1; return ASWF7_E_IO; }
+    if (split) {
+        if ((had_block && !write_part(w, work, 32)) ||
+            (snapshot_size && !write_part(w, w->history->image, snapshot_size)) ||
+            !write_part(w, wp, 44) ||
+            (P && !write_part(w, row->payload, P)) ||
+            !write_part(w, wp+44, 4)) return ASWF7_E_IO;
+    } else if (!write_part(w, work, piece_len)) {
+        return ASWF7_E_IO;
+    }
     if (fflush(w->f) != 0) { w->broken = 1; return ASWF7_E_IO; }
 
     /* --- update state --- */
-    w->fingerprint = fingerprint(w->fingerprint, work, piece_len);
+    w->input_only = 0;
+    if (w->history) {
+        int rc = aswf7_track(w->history, row->session, row->seq, 1);
+        if (rc != ASWF7_OK) { w->broken = 1; return rc; }
+    }
     w->closed_size = 0;
     if (had_block) w->last_block = old_end;
     w->end = old_end + piece_len;
 
     if (w->count == 0) {
-        w->session   = row->session;
         w->first_seq = row->seq;
     }
+    w->session = row->session;
     w->last_seq = row->seq;
     w->count   += 1;
     w->reopened_closed = 0;
@@ -490,6 +665,14 @@ int aswf7_close(aswf7_writer *w)
         return ASWF7_E_BROKEN;
     }
 
+    if (w->history && !w->reopened_closed) {
+        size_t remaining = 112u + w->history->body_size + (w->needs_checkpoint ? 48u : 0u);
+        if (w->end > (uint64_t)LONG_MAX - remaining ||
+            w->generation >= (uint64_t)INT64_MAX - w->needs_checkpoint)
+            return ASWF7_E_UNSUPPORTED;
+    }
+    int repair = repair_tail(w);
+    if (repair != ASWF7_OK) { aswf7_abort(w); return repair; }
     if (w->reopened_closed) {
         int failed = fclose(w->f);
         w->f = NULL;
@@ -500,16 +683,19 @@ int aswf7_close(aswf7_writer *w)
     if (w->generation >= INT64_MAX) return ASWF7_E_UNSUPPORTED;
 
     /* STA7 */
-    uint8_t sta[88];
-    size_t L = aswf7_make_state(sta, w->hdr_crc, w->generation + 1, w->count,
+    uint8_t simple[88];
+    uint8_t *sta = w->history ? w->history->image : simple;
+    size_t L = w->history ? aswf7_snapshot(w, w->generation + 1, w->end) :
+               aswf7_make_state(sta, w->hdr_crc, w->generation + 1, w->count,
                                 w->end, w->last_block,
                                 w->session, w->first_seq, w->last_seq);
 
     if (fseek(w->f, (long)w->end, SEEK_SET) != 0) { w->broken = 1; fclose(w->f); w->f = NULL; return ASWF7_E_IO; }
     if (fwrite(sta, 1, L, w->f) != L)             { w->broken = 1; fclose(w->f); w->f = NULL; return ASWF7_E_IO; }
     if (fflush(w->f) != 0)                        { w->broken = 1; fclose(w->f); w->f = NULL; return ASWF7_E_IO; }
+    w->input_only = 0;
     /* checkpoint first syncs the data (including STA7), then the slot. */
-    w->fingerprint = fingerprint(w->fingerprint, sta, L);
+    w->fingerprint = aswf7_fingerprint(w->fingerprint, sta, L);
     int rc = aswf7_checkpoint(w, (uint32_t)L);
     if (rc != ASWF7_OK) { w->broken = 1; fclose(w->f); w->f = NULL; return rc; }
 

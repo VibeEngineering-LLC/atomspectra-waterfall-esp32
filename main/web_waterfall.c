@@ -180,6 +180,8 @@ static esp_err_t h_status(httpd_req_t *req)
         "\"fin_err\":%" PRIu32 ",\"sat_rows\":%" PRIu32 ",\"sat_lost\":%" PRIu32 ",\"tail_lost\":%" PRIu32 ","
         "\"resync_no_row\":%" PRIu32 ",\"seg_evicted_delivered\":%" PRIu32 ",\"cleared_segs\":%" PRIu32 ","
         "\"write_last_us\":%" PRIu64 ",\"write_mean_us\":%" PRIu64 ",\"write_max_us\":%" PRIu64 ","
+        "\"phase_us\":[%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "],"
+        "\"phase_max_us\":[%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "],"
         "\"write_errors\":%" PRIu32 ",\"fsync_errors\":%" PRIu32 ",\"unclosed_at_start\":%" PRIu32 ","
         "\"channels\":%d}",
         s.recording ? "true" : "false", s.persist ? "true" : "false",
@@ -193,6 +195,8 @@ static esp_err_t h_status(httpd_req_t *req)
         s.fin_err, s.sat_rows, s.sat_lost, s.tail_lost,
         s.resync_no_row, s.seg_evicted_delivered, s.cleared_segs,
         s.write_last_us, s.write_mean_us, s.write_max_us,
+        s.phase_us[0], s.phase_us[1], s.phase_us[2], s.phase_us[3], s.phase_us[4],
+        s.phase_max_us[0], s.phase_max_us[1], s.phase_max_us[2], s.phase_max_us[3], s.phase_max_us[4],
         s.write_errors, s.fsync_errors, s.unclosed_at_start,
         WF_CHANNELS);
     if (n < 0 || n >= (int)sizeof(buf)) {   // ASWF v6: усечённый JSON не отдаём

@@ -11,5 +11,7 @@
 #define WF_V7_WORK_BYTES (8192u * 2u + 168u)
 bool wf_v7_rotate_before(const aswf7_writer *w, uint32_t payload_len, uint64_t limit);
 uint64_t wf_v7_effective_free(uint64_t total, uint64_t used, uint64_t duplicated_open_bytes);
+extern uint64_t wf_v7_append_us, wf_v7_sync_us; /* last row, microseconds */
+bool wf_v7_recover_file(const char *path);
 /* A row is successful only after BOTH append and per-row durable sync. */
 int wf_v7_append_sync(aswf7_writer *w, const aswf7_row *row, uint8_t *work, size_t cap);
