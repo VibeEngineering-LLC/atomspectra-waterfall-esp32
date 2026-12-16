@@ -11,6 +11,7 @@
 #include "wf_tail_plan.h"       // #RST-TAIL: писать ли строку на этом тике (host-pure)
 #include "wf_v7_store.h"
 #include "wf_v7_read.h"
+#include "wf_v7_meta.h"
 #include <fcntl.h>
 #include "wf_write_plan.h"      // ASWF v6 этап 1: решения писателя сегментов (host-pure)
 #include "boot_config.h"         // #AUD-DUP1: boot_config_get_session() — опора годна одну загрузку       // R7 (sweep-A): единый признак «калибровка есть» в шапке
@@ -661,6 +662,14 @@ static bool s_seg_has_cal;
 static double s_seg_cal[CALIB_COEFFS];
 static uint32_t s_seg_row_err;
 static uint32_t s_last_fin_err;
+static char s_seg_serial[sizeof s_snap->serial_number];
+static int s_seg_cal_n;
+static char s_v7_json[768];
+static int seg_cal_n(const spectrum_data_t *sp)
+{
+    return calib_export_present(sp) && calib_order_in_range(sp->calib_order, CALIB_COEFFS)
+        ? sp->calib_order + 1 : 0;
+}
 
 static bool seg_finalize(void)
 {
@@ -740,7 +749,11 @@ static bool seg_open_new(void)
     }
     uint8_t id[16]; esp_fill_random(id, sizeof id);
     memset(&s_v7, 0, sizeof s_v7);
-    int rc = aswf7_create_native(&s_v7, f, WF_CHANNELS, ASWF7_MASK_APPEND, id, v7_sync, NULL);
+    spectrum_get_meta(s_snap); /* serial/calibration belong to the immutable header */
+    size_t jl = wf_v7_seg_json(s_v7_json, sizeof s_v7_json, id, s_snap->calibration,
+                               seg_cal_n(s_snap), s_snap->serial_number);
+    int rc = jl ? aswf7_create(&s_v7, f, (const uint8_t *)s_v7_json, (uint32_t)jl, WF_CHANNELS,
+                               ASWF7_MASK_APPEND, v7_sync, NULL) : ASWF7_E_ARG;
     if (rc != ASWF7_OK) {
         wf7_port_close(f); /* SDK transfers ownership only on success. */
         struct stat failed;
@@ -760,10 +773,11 @@ static bool seg_open_new(void)
         hist_drop_diag_wf_flash_end();
         return false; /* Preserve the failed file; never truncate/reopen it. */
     }
-    spectrum_get_meta(s_snap);
     LOCK(); s_seg_interval = s_status.interval_sec; UNLOCK();
     s_seg_has_cal = calib_export_present(s_snap);
     memcpy(s_seg_cal, s_snap->calibration, sizeof s_seg_cal);
+    memcpy(s_seg_serial, s_snap->serial_number, sizeof s_seg_serial);
+    s_seg_cal_n = seg_cal_n(s_snap);
     long now = (long)time(NULL);
     long started = now >= (long)WF_SANE_EPOCH ? now : 0;
     s_seg_fp = s_v7.f;
@@ -1226,7 +1240,9 @@ static bool seg_write_row(const uint8_t *row, uint16_t dur, float temp, const wf
         spectrum_get_meta(s_snap);
         LOCK(); uint32_t iv = s_status.interval_sec; UNLOCK();
         rotate = wf_seg_params_changed(s_seg_interval, iv, s_seg_has_cal, s_seg_cal,
-                      calib_export_present(s_snap), s_snap->calibration, CALIB_COEFFS);
+                      calib_export_present(s_snap), s_snap->calibration, CALIB_COEFFS) ||
+                 s_seg_cal_n != seg_cal_n(s_snap) ||
+                 memcmp(s_seg_serial, s_snap->serial_number, sizeof s_seg_serial) != 0;
     }
     if (rotate) {
         (void)seg_finalize(); /* Failed closure is preserved; next row uses a new file. */
