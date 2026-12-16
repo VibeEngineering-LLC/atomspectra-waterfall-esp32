@@ -1,5 +1,6 @@
 #include "wf_v7_store.h"
 #include "wf_v7_io.h"
+#include "g64_enc.h"   /* verbatim copy of ESP32/scripts/aswf_v7_cycle/g64_enc.h (board-measured encoder) */
 #ifdef ESP_PLATFORM
 #include "esp_timer.h"
 #define WF_NOW() ((uint64_t)esp_timer_get_time())
@@ -13,6 +14,41 @@ bool wf_v7_rotate_before(const aswf7_writer *w, uint32_t payload_len, uint64_t l
     if (w->count % 256u == 0) added += 32u + (w->count ? 88u : 0u);
     if ((w->count + 1u) % 256u == 0) added += 48u;
     return w->count && (w->end > limit || added > limit - w->end);
+}
+uint32_t wf_v7_pack_row(const uint16_t *v, uint32_t n, uint8_t *out, size_t cap, uint8_t *code)
+{
+    if (code == NULL)
+        return 0;
+    if (v == NULL || out == NULL || n == 0u || n > 65536u || cap < WF_V7_PACK_BYTES(n)) {
+        *code = 0xFF;
+        return 0;
+    }
+
+    uint32_t raw = 2u * n;
+    size_t   pos = 0;
+    uint32_t grp[64];
+
+    for (uint32_t i = 0; i < n; i += 64u) {
+        uint32_t m = (n - i < 64u) ? (n - i) : 64u;
+        for (uint32_t j = 0; j < m; j++)
+            grp[j] = (uint32_t)v[i + j];
+        pos += g64_enc_group(grp, m, out + pos);
+        if (pos >= (size_t)raw)
+            goto raw16;
+    }
+
+    /* G64 path: encoded size fits within raw byte budget */
+    *code = 64;
+    return (uint32_t)pos;
+
+raw16:
+    /* RAW16 fallback: overwrite with little-endian u16 values */
+    for (uint32_t i = 0; i < n; i++) {
+        out[2u * i]      = (uint8_t)(v[i] & 0xFFu);
+        out[2u * i + 1u] = (uint8_t)(v[i] >> 8);
+    }
+    *code = 2;
+    return raw;
 }
 uint64_t wf_v7_effective_free(uint64_t total, uint64_t used, uint64_t duplicated_open_bytes)
 {

@@ -94,6 +94,9 @@ U static char  s_seg_serial[8];
 U static struct { uint32_t rec_session; } s_v6;
 U static aswf7_writer s_v7;
 U static uint8_t s_row_pack[16];
+U static uint8_t *s_g64;   /* 1.2.44: NULL keeps the RAW16 path in this space/age harness */
+uint32_t wf_v7_pack_row(const uint16_t *v, uint32_t n, uint8_t *out, size_t cap, uint8_t *code)
+    { (void)v; (void)n; (void)out; (void)cap; (void)code; return 0; }
 U static uint64_t s_write_samples;
 U static uint64_t s_write_us_total;
 

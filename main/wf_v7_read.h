@@ -65,7 +65,130 @@ static inline bool wf_v7_read_open(FILE *f, wf_v7_cursor_t *s)
     return true;
 }
 
-/* 1 = validated row, 0 = end or torn suffix, -1 = damaged suffix or I/O error.
+typedef struct {
+    FILE *f;
+    uint32_t left;      /* payload bytes not yet read from the file */
+    uint32_t crc;       /* running CRC over every byte read from the file */
+    size_t pos, len;    /* consumed / filled bytes of b */
+    uint8_t b[256];
+} wf_v7_src_t;
+
+static inline bool wf_v7_src_take(wf_v7_src_t *s, uint8_t *dst, size_t n)
+{
+    while (n > 0) {
+        if (s->pos == s->len) {
+            uint32_t chunk = s->left < 256 ? s->left : 256;
+            if (chunk == 0) return false;
+            if (fread(s->b, 1, chunk, s->f) != chunk) return false;
+            s->crc = ASWF7_CRC32(s->crc, s->b, chunk);
+            s->left -= chunk;
+            s->pos = 0;
+            s->len = chunk;
+        }
+        size_t k = n < s->len - s->pos ? n : s->len - s->pos;
+        memcpy(dst, s->b + s->pos, k);
+        dst += k;
+        s->pos += k;
+        n -= k;
+    }
+    return true;
+}
+
+static inline bool wf_v7_put(uint16_t *buf, uint32_t i, uint32_t v)
+{
+    if (v > 65535) return false;
+    if (buf != NULL) buf[i] = (uint16_t)v;
+    return true;
+}
+
+static inline bool wf_v7_group(wf_v7_src_t *s, uint16_t *buf, uint32_t base, uint32_t m)
+{
+    uint8_t g[256], d;
+    if (!wf_v7_src_take(s, &d, 1)) return false;
+    if (d == 0) {
+        for (uint32_t j = 0; j < m; j++)
+            if (!wf_v7_put(buf, base + j, 0)) return false;
+        return true;
+    }
+    if (d >= 129 && d <= 192) {
+        uint32_t k = d - 128;
+        if (k > m) return false;
+        for (uint32_t j = 0; j < m; j++)
+            if (!wf_v7_put(buf, base + j, 0)) return false;
+        int prev = -1;
+        for (uint32_t e = 0; e < k; e++) {
+            uint8_t x;
+            if (!wf_v7_src_take(s, &x, 1)) return false;
+            uint32_t idx = x & 63u;
+            uint32_t t = x >> 6;
+            if ((int)idx <= prev || idx >= m) return false;
+            prev = (int)idx;
+            uint32_t val;
+            if (t < 3) {
+                val = t + 1;
+            } else {
+                if (!wf_v7_src_take(s, g, 4)) return false;
+                val = (uint32_t)g[0] | (uint32_t)g[1] << 8 |
+                      (uint32_t)g[2] << 16 | (uint32_t)g[3] << 24;
+                if (val < 4) return false;
+            }
+            if (!wf_v7_put(buf, base + idx, val)) return false;
+        }
+        return true;
+    }
+    uint32_t w = d;
+    if (w != 1 && w != 2 && w != 4 && w != 8 && w != 16 && w != 32)
+        return false;
+    uint32_t nbytes = (m * w + 7u) / 8u;
+    if (!wf_v7_src_take(s, g, nbytes)) return false;
+    for (uint32_t j = 0; j < m; j++) {
+        uint32_t val;
+        if (w <= 8) {
+            uint32_t bit = j * w;
+            val = (uint32_t)(g[bit / 8u] >> (bit % 8u)) & ((1u << w) - 1u);
+        } else if (w == 16) {
+            val = (uint32_t)g[2u * j] | (uint32_t)g[2u * j + 1] << 8;
+        } else {
+            val = (uint32_t)g[4u * j] | (uint32_t)g[4u * j + 1] << 8 |
+                  (uint32_t)g[4u * j + 2] << 16 | (uint32_t)g[4u * j + 3] << 24;
+        }
+        if (!wf_v7_put(buf, base + j, val)) return false;
+    }
+    if ((m * w) % 8u != 0 && (g[nbytes - 1u] >> ((m * w) % 8u)) != 0)
+        return false;
+    return true;
+}
+
+static inline bool wf_v7_payload(wf_v7_src_t *s, uint16_t *buf, unsigned code, uint32_t channels)
+{
+    if (code == 0) {
+        for (uint32_t i = 0; i < channels; i++)
+            if (!wf_v7_put(buf, i, 0)) return false;
+        return true;
+    }
+    if (code == 1 || code == 2 || code == 4) {
+        for (uint32_t i = 0; i < channels; i++) {
+            uint8_t q[4];
+            if (!wf_v7_src_take(s, q, code)) return false;
+            uint32_t val = 0;
+            for (unsigned j = 0; j < code; j++)
+                val |= (uint32_t)q[j] << (8u * j);
+            if (!wf_v7_put(buf, i, val)) return false;
+        }
+        return true;
+    }
+    if (code == 64) {
+        uint32_t base;
+        for (base = 0; base < channels; base += 64u) {
+            uint32_t m = 64u < channels - base ? 64u : channels - base;
+            if (!wf_v7_group(s, buf, base, m)) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+/* 1 = validated row (codes 0, 1, 2, 4, 64; values above 65535 are damage), 0 = end or torn suffix, -1 = damaged suffix or I/O error.
  * This firmware never resumes a closed file. A closing pair is valid only at EOF.
  * Buf may be NULL for catalog scanning without materializing the spectrum. */
 static inline int wf_v7_read_next(FILE *f, wf_v7_cursor_t *s, uint16_t *buf,
@@ -120,25 +243,26 @@ static inline int wf_v7_read_next(FILE *f, wf_v7_cursor_t *s, uint16_t *buf,
             if (remaining < 4) goto end;
             if (fread(b, 1, 4, f) != 4) goto broken;
         }
-        uint32_t payload = 2u * s->channels;
-        if (remaining < 48u + payload) goto end;
-        if (memcmp(b, "ROW7", 4) || fread(b + 4, 1, 40, f) != 40 ||
-            aswf7_get_u32(b + 4) != 48u + payload || aswf7_get_u64(b + 8) != s->rows ||
-            aswf7_get_u32(b + 40) != 2) goto broken;
+        if (remaining < 48u) goto end;
+        if (memcmp(b, "ROW7", 4) || fread(b + 4, 1, 40, f) != 40) goto broken;
+        uint32_t length = aswf7_get_u32(b + 4);
+        unsigned code = b[40];
+        if (length < 48u || length - 48u > 4u * s->channels ||
+            aswf7_get_u64(b + 8) != s->rows || b[41] || b[42] || b[43]) goto broken;
+        uint32_t payload = length - 48u;
+        if (code == 0 || code == 1 || code == 2 || code == 4) {
+            if (payload != code * s->channels) goto broken;
+        } else if (code != 64) goto broken;
+        if (remaining < length) goto end;
         uint32_t session = aswf7_get_u32(b + 32), seq = aswf7_get_u32(b + 36);
         if (s->rows && (session != s->session || seq != s->last_seq + 1u)) goto broken;
         uint64_t raw_time = aswf7_get_u64(b + 16), duration = aswf7_get_u64(b + 24);
         int64_t time = raw_time <= INT64_MAX ? (int64_t)raw_time :
                        INT64_MIN + (int64_t)(raw_time - (UINT64_C(1) << 63));
-        uint32_t crc = ASWF7_CRC32(0, b, 44);
-        for (size_t i = 0; i < payload;) {
-            size_t n = payload - i < sizeof b ? payload - i : sizeof b;
-            if (fread(b, 1, n, f) != n) goto broken;
-            crc = ASWF7_CRC32(crc, b, n);
-            if (buf) for (size_t j = 0; j < n; j += 2)
-                buf[(i + j) / 2] = (uint16_t)(b[j] | ((uint16_t)b[j+1] << 8));
-            i += n;
-        }
+        wf_v7_src_t src;
+        src.f = f; src.left = payload; src.crc = ASWF7_CRC32(0, b, 44); src.pos = 0; src.len = 0;
+        if (!wf_v7_payload(&src, buf, code, s->channels) || src.left || src.pos != src.len) goto broken;
+        uint32_t crc = src.crc;
         if (fread(b, 1, 4, f) != 4 || aswf7_get_u32(b) != crc ||
             duration > UINT64_MAX - s->duration_us || s->rows == UINT32_MAX) goto broken;
         if (!s->rows) {

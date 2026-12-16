@@ -301,6 +301,7 @@ static TaskHandle_t      s_wf_fs_task;
 static uint32_t          s_fs_flushed; // глоб. индекс следующей строки к записи на флеш
 static uint8_t          *s_fs_buf;     // PSRAM-буфер строки для consumer (16384 Б)
 static uint8_t          *s_row_pack;   // PSRAM pack WF_ROW_STRIDE (16410) — one writer
+static uint8_t          *s_g64;        // PSRAM encoded row payload (G64 or RAW16), wf_fs_task only
 static uint16_t          s_fs_dur;     // длительность копируемой строки (только в consumer)
 static float             s_fs_temp;    // #FW-41: t1 копируемой строки (только в consumer)
 
@@ -1226,6 +1227,7 @@ void spectrogram_init(void)
     s_wf_snap  = heap_caps_malloc(sizeof(spectrum_data_t), MALLOC_CAP_SPIRAM);
     s_fs_buf   = heap_caps_malloc(WF_ROW_BYTES, MALLOC_CAP_SPIRAM);   // #FW-6 consumer
     s_row_pack = heap_caps_malloc(WF_V7_WORK_BYTES, MALLOC_CAP_SPIRAM);  // SDK frame stays off stack
+    s_g64      = heap_caps_malloc(WF_V7_PACK_BYTES(WF_CHANNELS), MALLOC_CAP_SPIRAM);  // 1.2.44: row encoder output
     // v3: baseline (32 КБ) — не критично, пишем нули если нет PSRAM
     s_baseline = heap_caps_calloc(WF_CHANNELS, sizeof(uint32_t), MALLOC_CAP_SPIRAM);
     if (!s_baseline) ESP_LOGW(TAG, "baseline alloc failed — zeros on start");
@@ -1233,7 +1235,7 @@ void spectrogram_init(void)
     s_dose_lut = heap_caps_malloc(WF_CHANNELS * sizeof(float), MALLOC_CAP_SPIRAM);
     if (!s_dose_lut) ESP_LOGW(TAG, "dose_lut alloc failed — curve disabled");
 
-    if (!s_ring || !s_dur || !s_temp || !s_prev || !s_row || !s_snap || !s_wf_snap || !s_fs_buf || !s_row_pack || !s_meta) {
+    if (!s_ring || !s_dur || !s_temp || !s_prev || !s_row || !s_snap || !s_wf_snap || !s_fs_buf || !s_row_pack || !s_g64 || !s_meta) {
         ESP_LOGE(TAG, "PSRAM alloc failed");
         s_status.ready = false;
         return;
@@ -1274,13 +1276,18 @@ static uint32_t          s_seg_open_fail;   // number of failed segment opens
 static bool seg_write_row(const uint8_t *row, uint16_t dur, float temp, const wf_row_meta_t *meta, uint32_t g, uint32_t row_epoch)
 {
     (void)temp; /* Unsupported metadata remains in the live RAM/export path. */
+    uint8_t code = 2;   /* 1.2.44: G64 when shorter than RAW16; encoded outside FSLOCK */
+    uint32_t plen = s_g64 ? wf_v7_pack_row((const uint16_t *)row, WF_CHANNELS, s_g64,
+                                           WF_V7_PACK_BYTES(WF_CHANNELS), &code) : 0;
+    const uint8_t *payload = plen ? s_g64 : row;
+    if (!plen) { code = 2; plen = WF_ROW_BYTES; }
     FSLOCK();
     if (!wf_row_is_current(row_epoch, s_wf_epoch)) { FSUNLOCK(); return true; }
     int64_t ph[4] = { esp_timer_get_time() };
     bool rotate = s_seg_fp && (wf6_must_close(&s_v6, s_seg_rows, g) ||
                   s_seg_rec_session != s_v6.rec_session ||
                   ph[0] - s_seg_opened_us >= wf_seg_max_age_us(WF_SEG_MAX_AGE_SEC, s_seg_interval) ||   /* F14: segment age max(3600 s, 4 intervals), checked when a row arrives */
-                  wf_v7_rotate_before(&s_v7, WF_ROW_BYTES, WF_SEG_MAX_BYTES));
+                  wf_v7_rotate_before(&s_v7, plen, WF_SEG_MAX_BYTES));
     if (s_seg_fp && !rotate) {
         spectrum_get_meta(s_snap);
         LOCK(); uint32_t iv = s_status.interval_sec; UNLOCK();
@@ -1308,8 +1315,8 @@ static bool seg_write_row(const uint8_t *row, uint16_t dur, float temp, const wf
     aswf7_row r = {
         .t = meta->ts ? (int64_t)meta->ts * INT64_C(10000000) : INT64_MIN,
         .d_us = (uint64_t)dur * UINT64_C(1000000),
-        .session = s_v6.rec_session, .seq = g, .code = 2,
-        .payload = row, .payload_len = WF_ROW_BYTES
+        .session = s_v6.rec_session, .seq = g, .code = code,
+        .payload = payload, .payload_len = plen
     };
     ph[3] = esp_timer_get_time();
     int64_t started = ph[3];
