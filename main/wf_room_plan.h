@@ -7,6 +7,14 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+// F14: age limit of an open segment, max(base, 4 * interval): at slow intervals a fixed hour
+// would give a file per row and the 256-file registry would run out long before the space.
+static inline int64_t wf_seg_max_age_us(uint32_t base_sec, uint32_t interval_sec)
+{
+    uint64_t four = 4ull * interval_sec;
+    return (int64_t)(four > base_sec ? four : base_sec) * 1000000;
+}
+
 static inline bool wf_free_trusted(uint64_t total, uint64_t used, uint64_t seg_bytes, uint64_t need)
 {
     if (total == 0 || used > total) return false;

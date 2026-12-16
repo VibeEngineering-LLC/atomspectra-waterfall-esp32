@@ -1279,7 +1279,7 @@ static bool seg_write_row(const uint8_t *row, uint16_t dur, float temp, const wf
     int64_t ph[4] = { esp_timer_get_time() };
     bool rotate = s_seg_fp && (wf6_must_close(&s_v6, s_seg_rows, g) ||
                   s_seg_rec_session != s_v6.rec_session ||
-                  ph[0] - s_seg_opened_us >= (int64_t)WF_SEG_MAX_AGE_SEC * 1000000 ||   /* F14: segment age, checked when a row arrives */
+                  ph[0] - s_seg_opened_us >= wf_seg_max_age_us(WF_SEG_MAX_AGE_SEC, s_seg_interval) ||   /* F14: segment age max(3600 s, 4 intervals), checked when a row arrives */
                   wf_v7_rotate_before(&s_v7, WF_ROW_BYTES, WF_SEG_MAX_BYTES));
     if (s_seg_fp && !rotate) {
         spectrum_get_meta(s_snap);

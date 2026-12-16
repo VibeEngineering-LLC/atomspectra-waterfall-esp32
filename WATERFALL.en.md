@@ -79,7 +79,7 @@ palette is expanded into a 256-level LUT). Default is **Inferno**.
 | PSRAM ring | 256 rows × 16 KB = **4 MB** (`WF_RING_ROWS_DEFAULT`) | `main/spectrogram.h` |
 | Default interval | 5 s (`WF_INTERVAL_DEFAULT`), range **5…3600** s (`WF_INTERVAL_MIN`/`WF_INTERVAL_MAX`) | `main/spectrogram.h` |
 | Rows per segment | 64 (`WF_SEG_MAX_ROWS`) ≈ 1 MB payload | `main/spectrogram.h` |
-| Maximum age of an open segment | 3600 s (`WF_SEG_MAX_AGE_SEC`), checked when a row arrives | `main/spectrogram.h` |
+| Maximum age of an open segment | the larger of 3600 s (`WF_SEG_MAX_AGE_SEC`) and four recording intervals, checked when a row arrives | `main/spectrogram.h` |
 | Segment header reserve | 4096 B (`WF_HDR_RESERVE`), payload at offset 4104 (`WF_SEG_HEADER`) | `main/spectrogram.h` |
 | Data type | `uint16` little-endian | `main/web_waterfall.c` |
 
@@ -111,7 +111,7 @@ be pulled and read independently of the others.
 | Property | Behaviour |
 |---|---|
 | Segment size | up to **1 MB** (`WF_SEG_MAX_BYTES`), which is at least 63 rows |
-| Finalisation | when the next row does not fit into 1 MB, **OR** when the segment is one hour old (`WF_SEG_MAX_AGE_SEC` = 3600 s), **OR** when the interval, calibration or instrument changes. The age is checked when a row arrives: at a 600 s interval a file holds up to 6 rows, at 3600 s one row |
+| Finalisation | when the next row does not fit into 1 MB, **OR** when the segment age reaches the larger of 3600 s (`WF_SEG_MAX_AGE_SEC`) and four recording intervals, **OR** when the interval, calibration or instrument changes. The age is checked when a row arrives: at a 600 s interval a file holds about 6 rows, at 3600 s about 4 |
 | Survives reboot | on boot `spectrogram_restore()` reconciles `/storage/wf`: deletes empty stubs, restores the index; **if recording was active — continues into a NEW segment** (no mid-segment append, every file stays valid) |
 | Flash full, or 256 files reached | **keep-last ring**: the oldest not-yet-sent segment is overwritten; `flash_full=true`, `seg_evicted` grows (safe). If free space cannot be measured, nothing is deleted |
 | Partition does not mount | data is not erased: the board runs without flash recording, the reason is in `fs_state` and `fs_error` of `/api/system` and `/api/status`. Only a partition without a LittleFS signature (a new board) is formatted automatically |
@@ -119,8 +119,8 @@ be pulled and read independently of the others.
 | Open segment | marked `finalized:false` in `/segments` (by the open file's index); no need to pull it before finalise |
 
 Total storage capacity ≈ **763 rows**. At a 10-min interval that's ≈ **5.3 days** of
-continuous recording. At a 1-hour interval every row is a separate file, so the archive
-is limited by the number of files: 256 ≈ **10.7 days** (before the keep-last ring engages).
+continuous recording. At slow intervals the number of files can limit the archive before the space does:
+256 files at a 1-hour interval (about 4 rows per file) ≈ **42 days** (before the keep-last ring engages).
 
 > **Stability (#STAB-2, 2026-07-04):** a 9.40 h board-path recording run — 0 reboots, 0
 > `seg_dropped`, every `SEG_ROLLOVER` clean (see the #WF-1 fix in

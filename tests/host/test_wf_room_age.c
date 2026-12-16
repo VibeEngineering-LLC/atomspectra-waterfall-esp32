@@ -248,6 +248,7 @@ static bool seg_open_new(void)
     s_seg_fp  = stdout;
     s_seg_rows = 0;
     s_seg_opened_us = now_us;
+    s_seg_interval = s_status.interval_sec;
     fs_used += 4096;
     return true;
 }
@@ -507,9 +508,27 @@ static void case_p(void)
     CHECK(n_unlink == 0);
 }
 
+/* age limit = max(3600, 4 * interval): no rotation one second before, rotation at it */
+static void case_q(uint32_t step, int64_t limit_sec)
+{
+    printf("case q: interval %u, limit %d s\n", (unsigned)step, (int)limit_sec);
+    setup(0, 0);
+    s_status.interval_sec = step;
+    row();
+    now_us += (limit_sec - 1) * 1000000LL;
+    row();
+    CHECK(n_final == 0);
+    now_us += 1000000LL;
+    row();
+    CHECK(n_final == 1);
+}
+
 /* ---------- main ---------- */
 int main(void)
 {
+    case_q(5, 3600);
+    case_q(600, 3600);
+    case_q(3600, 14400);
     case_a();
     case_b();
     case_c();
