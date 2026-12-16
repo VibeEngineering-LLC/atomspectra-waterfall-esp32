@@ -81,8 +81,11 @@ test_wf_offload_claim: test_wf_offload_claim.c ../../main/wf_offload_claim_plan.
 test_aswf_v6: test_aswf_v6.c ../../main/aswf_v6.h ../../main/aswf_v6_hdr.h ../../main/wf_v6_plan.h
 	$(CC) $(CFLAGS) -o test_aswf_v6 test_aswf_v6.c
 
-test: $(SRCS) test_util.h socket_budget_check.sh ../../main/socket_budget.h test_import_body_plan test_import_tmp_plan test_n42_time_plan test_spectrum_gz_plan test_glue_cache test_glue_monitor test_glue_cache_oom test_glue_meta_w test_glue_fold test_epoch_atomic test_glue_epoch test_spectrum_gz_async_plan test_spectrum_gz_job test_glue_gz_async test_mdns_txt_plan test_tcp_reset test_cmdlog test_wf_write_plan test_aswf_v6 test_glue_v6fw test_flash_quiet_slices test_wf_offload_claim
+test: $(SRCS) test_util.h socket_budget_check.sh ../../main/socket_budget.h test_import_body_plan test_import_tmp_plan test_n42_time_plan test_spectrum_gz_plan test_glue_cache test_glue_monitor test_glue_cache_oom test_glue_meta_w test_glue_fold test_epoch_atomic test_glue_epoch test_spectrum_gz_async_plan test_spectrum_gz_job test_glue_gz_async test_mdns_txt_plan test_tcp_reset test_cmdlog test_wf_write_plan test_aswf_v6 test_glue_v6fw test_flash_quiet_slices test_wf_offload_claim test_boot_journal test_storage_mount test_wf_room_age
 	$(CC) $(CFLAGS) -o test_runner $(SRCS) -lm
+	./test_boot_journal
+	./test_storage_mount
+	./test_wf_room_age
 	./test_flash_quiet_slices
 	./test_wf_offload_claim
 	./test_runner
@@ -123,6 +126,23 @@ glue_fw/gen/fn_export.inc: ../../main/web_waterfall.c glue_fw/extract_fn.py
 	python3 glue_fw/extract_fn.py ../../main/web_waterfall.c h_export_aswf > $@
 test_glue_v6fw: test_glue_v6fw.c glue_fw/gen/fn_spectrogram.inc glue_fw/gen/fn_export.inc ../../main/wf_v6_fw.inc ../../main/wf_v6_plan.h
 	$(CC) -std=gnu11 -Wall -Wextra -O2 -Iglue -I. -I../../main -Iglue_fw -o test_glue_v6fw test_glue_v6fw.c -lm
+
+# 1.2.43, аудит wf-1243: журнал перезапусков (F03/F06), монтирование storage (F01), место/реестр/возраст сегмента (F02/F13/F14/F18) - настоящий код из main/.
+test_boot_journal: test_boot_journal.c ../../main/boot_journal.c stub_bj/*.h stub_bj/freertos/*.h
+	$(CC) -std=gnu11 -Wall -Wextra -O2 -Istub_bj -I../../main -o $@ test_boot_journal.c
+glue_fw/gen/fn_storage_mount.inc: ../../main/spectrum.c glue_fw/extract_fn.py
+	@mkdir -p glue_fw/gen
+	sed -n '/^static storage_state_t *s_fs_state/,/^static esp_err_t *s_fs_err/p' $< | tr -d '\r' > $@
+	python3 glue_fw/extract_fn.py $< st_mount st_signature st_format st_pause storage_mount >> $@
+test_storage_mount: test_storage_mount.c glue_fw/gen/fn_storage_mount.inc ../../main/storage_mount_plan.h
+	$(CC) -std=gnu11 -Wall -Wextra -O2 -I../../main -Iglue_fw/gen -o $@ test_storage_mount.c
+glue_fw/gen/fn_wf_room.inc: ../../main/spectrogram.c glue_fw/extract_fn.py
+	@mkdir -p glue_fw/gen
+	python3 glue_fw/extract_fn.py $< flash_free_bytes evict_oldest make_room seg_write_row > $@
+test_wf_room_age: test_wf_room_age.c glue_fw/gen/fn_wf_room.inc ../../main/wf_room_plan.h ../../main/spectrogram.h
+	$(CC) -std=gnu11 -Wall -Wextra -O2 -Iglue -I../../main -Iglue_fw/gen -o $@ test_wf_room_age.c
+test-audit-1243: test_boot_journal test_storage_mount test_wf_room_age
+	./test_boot_journal && ./test_storage_mount && ./test_wf_room_age
 
 # release-gate 1.2.36 pass1 С-2: тесты СКЛЕЙКИ - сам main/*.c (не копия) с заглушками IDF/FreeRTOS из glue/ (учёт блоков glue_alloc).
 GLUE_DEPS = glue/glue_stubs.c glue/*.h glue/freertos/*.h
@@ -213,7 +233,7 @@ tsan: test_seq_stress.c ../../main/seq_copy.h
 	TSAN_OPTIONS="halt_on_error=0 exitcode=0" ./test_seq_stress_tsan
 
 clean:
-	rm -f test_runner test_runner_asan bench_json_fmt test_import_body_plan test_import_tmp_plan test_n42_time_plan test_spectrum_gz_plan test_seq_stress test_seq_stress_tsan test_glue_cache test_glue_monitor test_glue_cache_oom test_glue_meta_w test_glue_fold test_epoch_atomic test_glue_epoch test_spectrum_gz_async_plan test_spectrum_gz_job test_glue_gz_async test_mdns_txt_plan test_tcp_reset test_cmdlog test_wf_write_plan test_aswf_v6 test_glue_v6fw test_flash_quiet_slices test_wf_offload_claim
+	rm -f test_runner test_runner_asan bench_json_fmt test_import_body_plan test_import_tmp_plan test_n42_time_plan test_spectrum_gz_plan test_seq_stress test_seq_stress_tsan test_glue_cache test_glue_monitor test_glue_cache_oom test_glue_meta_w test_glue_fold test_epoch_atomic test_glue_epoch test_spectrum_gz_async_plan test_spectrum_gz_job test_glue_gz_async test_mdns_txt_plan test_tcp_reset test_cmdlog test_wf_write_plan test_aswf_v6 test_glue_v6fw test_flash_quiet_slices test_wf_offload_claim test_boot_journal test_storage_mount test_wf_room_age
 
 # UI-P1: замер до/после старого(vsnprintf-loop)/нового(json_append_uint32_csv)
 # форматтера бинов — числа для отчёта, не гейт ALL PASSED.
