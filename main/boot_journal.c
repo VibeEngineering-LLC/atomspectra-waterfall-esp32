@@ -7,6 +7,7 @@
 #include <stdarg.h>
 #include <inttypes.h>
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_system.h"
@@ -116,6 +117,10 @@ static int bj_sn_fw(char *buf, size_t cap, size_t off, const char *fw)
 
 /* ─────────────────────────── NVS I/O ───────────────────────────── */
 
+static bool g_dirty;        /* state must be saved at the next tick */
+static bool g_load_failed;  /* stored journal could not be read: never save over it, retry the read */
+typedef enum { BJ_LOADED, BJ_ABSENT, BJ_READ_ERR } bj_load_t;
+
 static esp_err_t bj_nvs_save(void)
 {
     nvs_handle_t h;
@@ -125,59 +130,119 @@ static esp_err_t bj_nvs_save(void)
         return e;
     }
     e = nvs_set_blob(h, BJ_KEY, &g_st, sizeof(g_st));
-    if (e == ESP_OK) e = nvs_commit(h);
+    if (e == ESP_OK) {
+        e = nvs_commit(h);
+    }
     nvs_close(h);
     if (e != ESP_OK) {
-        ESP_LOGW("bootjrnl", "nvs_commit failed: %s", esp_err_to_name(e));
+        ESP_LOGW("bootjrnl", "nvs save failed: %s", esp_err_to_name(e));
         return e;
     }
     g_last_save_us = esp_timer_get_time();
+    g_dirty = false;
     return ESP_OK;
 }
 
-static void bj_load_or_reset(void)
+static bj_load_t bj_load(bj_blob_t *dst)
 {
-    memset(&g_st, 0, sizeof(g_st));
-
+    memset(dst, 0, sizeof(*dst));
     nvs_handle_t h;
     esp_err_t e = nvs_open(BJ_NS, NVS_READONLY, &h);
+    if (e == ESP_ERR_NVS_NOT_FOUND) return BJ_ABSENT;
     if (e != ESP_OK) {
-        ESP_LOGW("bootjrnl", "nvs_open RO failed: %s – starting fresh",
-                 esp_err_to_name(e));
-        g_total_at_boot = 0;
-        return;
+        ESP_LOGW("bootjrnl", "nvs_open RO failed: %s", esp_err_to_name(e));
+        return BJ_READ_ERR;
     }
-
     size_t sz = 0;
     e = nvs_get_blob(h, BJ_KEY, NULL, &sz);
-    if (e != ESP_OK || sz != sizeof(bj_blob_t)) {
-        ESP_LOGW("bootjrnl", "blob absent or wrong size – starting fresh");
+    if (e == ESP_ERR_NVS_NOT_FOUND) { nvs_close(h); return BJ_ABSENT; }
+    if (e != ESP_OK) {
+        ESP_LOGW("bootjrnl", "nvs_get_blob size failed: %s", esp_err_to_name(e));
         nvs_close(h);
-        g_total_at_boot = 0;
-        return;
+        return BJ_READ_ERR;
     }
-
-    e = nvs_get_blob(h, BJ_KEY, &g_st, &sz);
+    if (sz != sizeof(*dst)) {
+        ESP_LOGW("bootjrnl", "blob size mismatch: %zu != %zu", sz, sizeof(*dst));
+        nvs_close(h);
+        return BJ_ABSENT;
+    }
+    e = nvs_get_blob(h, BJ_KEY, dst, &sz);
     nvs_close(h);
     if (e != ESP_OK) {
-        ESP_LOGW("bootjrnl", "nvs_get_blob failed: %s – starting fresh",
-                 esp_err_to_name(e));
-        memset(&g_st, 0, sizeof(g_st));
-        g_total_at_boot = 0;
-        return;
+        ESP_LOGW("bootjrnl", "nvs_get_blob read failed: %s", esp_err_to_name(e));
+        memset(dst, 0, sizeof(*dst));
+        return BJ_READ_ERR;
     }
-
-    if (g_st.hdr.magic != BJ_MAGIC ||
-        g_st.hdr.version != BJ_VERSION ||
-        g_st.hdr.head >= BJ_N ||
-        g_st.hdr.count > BJ_N) {
-        ESP_LOGW("bootjrnl", "magic/version/head/count invalid – starting fresh");
-        memset(&g_st, 0, sizeof(g_st));
-        g_total_at_boot = 0;
-        return;
+    if (dst->hdr.magic != BJ_MAGIC || dst->hdr.version != BJ_VERSION ||
+        dst->hdr.head >= BJ_N || dst->hdr.count > BJ_N) {
+        ESP_LOGW("bootjrnl", "bad header in stored blob");
+        memset(dst, 0, sizeof(*dst));
+        return BJ_ABSENT;
     }
+    return BJ_LOADED;
+}
 
+static void bj_append(const bj_entry_t *cur)
+{
+    g_st.hdr.magic = BJ_MAGIC;
+    g_st.hdr.version = BJ_VERSION;
     g_total_at_boot = g_st.hdr.total_s;
+    g_st.hdr.boots++;
+    g_st.e[g_st.hdr.head] = *cur;
+    g_st.e[g_st.hdr.head].boot_no = g_st.hdr.boots;
+    g_st.hdr.head = (g_st.hdr.head + 1u) % BJ_N;
+    if (g_st.hdr.count < BJ_N) g_st.hdr.count++;
+    g_dirty = true;
+}
+
+/* retry reading the stored blob; caller holds g_mtx and g_load_failed is true */
+static void bj_retry_load(void)
+{
+    bj_blob_t *tmp = heap_caps_malloc(sizeof(*tmp), MALLOC_CAP_SPIRAM);
+    if (tmp == NULL) return;
+    bj_load_t r = bj_load(tmp);
+    if (r != BJ_READ_ERR) {
+        g_load_failed = false;
+        g_dirty = true;
+        if (r == BJ_LOADED) {
+            /* preserve the in-flight boot entry before overwriting g_st */
+            bj_entry_t cur = g_st.e[(g_st.hdr.head + BJ_N - 1u) % BJ_N];
+            g_st = *tmp;
+            bj_append(&cur);
+            g_st.hdr.total_s = g_total_at_boot + cur.run_s;
+        }
+    }
+    heap_caps_free(tmp);
+}
+
+/* ─────────────────────────── tick ──────────────────────────────── */
+
+static void bj_tick(void)
+{
+    uint32_t up_s = (uint32_t)(esp_timer_get_time() / 1000000LL);
+    xSemaphoreTake(g_mtx, portMAX_DELAY);
+
+    if (g_st.hdr.count > 0) {
+        bj_entry_t *en = &g_st.e[(g_st.hdr.head + BJ_N - 1u) % BJ_N];
+        if (en->start_unix == 0) {
+            time_t t = time(NULL);
+            if (t > 1700000000) {
+                en->start_unix = (int64_t)t - (int64_t)up_s;
+                g_dirty = true;
+            }
+        }
+        en->run_s = up_s;
+        g_st.hdr.total_s = g_total_at_boot + (uint64_t)up_s;
+    }
+
+    if (g_load_failed) bj_retry_load();
+
+    if (!g_load_failed &&
+        (g_dirty || esp_timer_get_time() - g_last_save_us >= (int64_t)BJ_SAVE_IV * 1000000LL)) {
+        if (bj_nvs_save() != ESP_OK) g_dirty = true; /* retried at next 30 s tick */
+    }
+
+    xSemaphoreGive(g_mtx);
 }
 
 /* ─────────────────────────── timer & task ──────────────────────── */
@@ -185,9 +250,7 @@ static void bj_load_or_reset(void)
 static void bj_tmr_cb(void *arg)
 {
     (void)arg;
-    if (g_task) {
-        xTaskNotifyGive(g_task);
-    }
+    if (g_task) xTaskNotifyGive(g_task);
 }
 
 static void bj_task_fn(void *arg)
@@ -195,46 +258,7 @@ static void bj_task_fn(void *arg)
     (void)arg;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-
-        bool need_save = false;
-        uint32_t up_s = (uint32_t)(esp_timer_get_time() / 1000000LL);
-
-        xSemaphoreTake(g_mtx, portMAX_DELAY);
-
-        uint32_t cur = (g_st.hdr.head + BJ_N - 1u) % BJ_N;
-
-        if (g_st.hdr.count > 0) {
-            bj_entry_t *en = &g_st.e[cur];
-            if (en->start_unix == 0) {
-                time_t t = time(NULL);
-                if (t > 1700000000) {
-                    en->start_unix = (int64_t)t - (int64_t)up_s;
-                    need_save = true;
-                }
-            }
-            en->run_s = up_s;
-            g_st.hdr.total_s = g_total_at_boot + (uint64_t)up_s;
-        }
-
-        xSemaphoreGive(g_mtx);
-
-        bool do_save = need_save ||
-                       (g_last_save_us != 0 &&
-                        (esp_timer_get_time() - g_last_save_us) >= (int64_t)BJ_SAVE_IV * 1000000LL) ||
-                       (g_last_save_us == 0 && need_save);
-
-        if (do_save ||
-            (g_last_save_us != 0 &&
-             (esp_timer_get_time() - g_last_save_us) >= (int64_t)BJ_SAVE_IV * 1000000LL)) {
-            /* re-acquire for save (not strictly needed since we only write
-               the blob, but keep it clean) */
-            xSemaphoreTake(g_mtx, portMAX_DELAY);
-            esp_err_t se = bj_nvs_save();
-            xSemaphoreGive(g_mtx);
-            if (se != ESP_OK) {
-                ESP_LOGW("bootjrnl", "periodic save failed: %s", esp_err_to_name(se));
-            }
-        }
+        bj_tick();
     }
 }
 
@@ -242,115 +266,87 @@ static void bj_task_fn(void *arg)
 
 void boot_journal_init(const char *fw_version)
 {
-    if (g_ok) return;  /* idempotent */
-    if (!g_mtx) g_mtx = xSemaphoreCreateMutex();
+    if (g_ok) return; /* idempotent */
+
     if (!g_mtx) {
-        ESP_LOGW("bootjrnl", "mutex create failed");
-        return;
+        g_mtx = xSemaphoreCreateMutex();
+        if (g_mtx == NULL) {
+            ESP_LOGE("bootjrnl", "mutex create failed");
+            return;
+        }
     }
 
-    bj_load_or_reset();
+    g_load_failed = (bj_load(&g_st) == BJ_READ_ERR);
 
-    /* increment boots & append entry */
-    g_st.hdr.boots++;
-    uint32_t idx = g_st.hdr.head;  /* where to write (oldest if full) */
-
-    bj_entry_t *en = &g_st.e[idx];
-    en->boot_no      = g_st.hdr.boots;
-    en->start_unix   = 0;
-    en->run_s        = 0;
-    en->reset_reason = (uint8_t)esp_reset_reason();
-
-    if (fw_version == NULL) {
-        en->fw[0] = '\0';
-    } else {
+    bj_entry_t cur = {0};
+    cur.reset_reason = (uint8_t)esp_reset_reason();
+    if (fw_version != NULL) {
         size_t len = strlen(fw_version);
-        if (len >= BJ_FW) len = BJ_FW - 1;
-        memcpy(en->fw, fw_version, len);
-        en->fw[len] = '\0';
+        if (len >= (size_t)BJ_FW) len = (size_t)BJ_FW - 1;
+        memcpy(cur.fw, fw_version, len);
+        cur.fw[len] = '\0';
+    }
+    bj_append(&cur);
+
+    if (g_load_failed) {
+        ESP_LOGW("bootjrnl", "stored journal unreadable: kept, not overwritten");
+    } else {
+        xSemaphoreTake(g_mtx, portMAX_DELAY);
+        esp_err_t e = bj_nvs_save();
+        xSemaphoreGive(g_mtx);
+        if (e != ESP_OK) {
+            ESP_LOGW("bootjrnl", "initial save failed: %s", esp_err_to_name(e));
+        }
     }
 
-    g_st.hdr.head  = (g_st.hdr.head + 1) % BJ_N;
-    if (g_st.hdr.count < BJ_N) g_st.hdr.count++;
-
-    /* initial save */
-    xSemaphoreTake(g_mtx, portMAX_DELAY);
-    esp_err_t e = bj_nvs_save();
-    xSemaphoreGive(g_mtx);
-    if (e != ESP_OK) {
-        ESP_LOGW("bootjrnl", "initial save failed: %s", esp_err_to_name(e));
-    }
-
-    /* create periodic timer */
-    const esp_timer_create_args_t targs = {
-        .callback = bj_tmr_cb,
-        .name     = "bj_tmr",
-    };
-    e = esp_timer_create(&targs, &g_tmr);
-    if (e != ESP_OK) {
-        ESP_LOGW("bootjrnl", "esp_timer_create failed: %s", esp_err_to_name(e));
+    /* periodic 30 s timer nudges the task */
+    const esp_timer_create_args_t targs = { .callback = bj_tmr_cb, .name = "bj_tmr" };
+    esp_err_t te = esp_timer_create(&targs, &g_tmr);
+    if (te != ESP_OK) {
+        ESP_LOGW("bootjrnl", "timer create failed: %s", esp_err_to_name(te));
         g_tmr = NULL;
     } else {
-        e = esp_timer_start_periodic(g_tmr, BJ_TIMER_PERIOD_US);
-        if (e != ESP_OK) {
-            ESP_LOGW("bootjrnl", "esp_timer_start_periodic failed: %s", esp_err_to_name(e));
+        te = esp_timer_start_periodic(g_tmr, BJ_TIMER_PERIOD_US);
+        if (te != ESP_OK) {
+            ESP_LOGW("bootjrnl", "timer start failed: %s", esp_err_to_name(te));
             esp_timer_delete(g_tmr);
             g_tmr = NULL;
         }
     }
 
-    /* create worker task */
-    BaseType_t rt = xTaskCreate(
-        bj_task_fn, "bj_task", BJ_TASK_STACK, NULL, BJ_TASK_PRIO, &g_task);
+    BaseType_t rt = xTaskCreate(bj_task_fn, "bj_task", BJ_TASK_STACK, NULL, BJ_TASK_PRIO, &g_task);
     if (rt != pdPASS) {
-        ESP_LOGW("bootjrnl", "xTaskCreate failed (pd=%ld)", (long)rt);
+        ESP_LOGW("bootjrnl", "task create failed");
         g_task = NULL;
     }
 
     g_ok = true;
 }
-
 /* ─────────────────────────── JSON ──────────────────────────────── */
 
-int boot_journal_json(char *out, size_t cap)
+static int bj_format(const bj_blob_t *tmp, uint64_t tatb, char *out, size_t cap)
 {
-    if (cap == 0) return -1;
-
-    if (!g_ok) {
-        if (cap < 35) return -1;  /* len of zero doc + NUL */
-        int n = snprintf(out, cap, "{\"boots\":0,\"total_s\":0,\"entries\":[]}");
-        if (n < 0 || (size_t)n >= cap) return -1;
-        return n;
-    }
-
-    /* copy state under lock */
-    static bj_blob_t tmp;
-    xSemaphoreTake(g_mtx, portMAX_DELAY);
-    memcpy(&tmp, &g_st, sizeof(bj_blob_t));
-    uint64_t tatb = g_total_at_boot;
-    xSemaphoreGive(g_mtx);
-
     uint32_t up_s = (uint32_t)(esp_timer_get_time() / 1000000LL);
     uint64_t total_live = tatb + (uint64_t)up_s;
-    uint32_t count = tmp.hdr.count;
+    uint32_t count = tmp->hdr.count;
     if (count > BJ_N) count = BJ_N;
 
     size_t off = 0;
     int r;
 
     r = bj_sn(out, cap, off, "{\"boots\":%" PRIu32 ",\"total_s\":%" PRIu64 ",\"entries\":[",
-              tmp.hdr.boots, total_live);
+              tmp->hdr.boots, total_live);
     if (r < 0) return -1;
     off = (size_t)r;
 
     for (uint32_t i = 0; i < count; i++) {
         uint32_t idx;
         if (count > 0) {
-            idx = (tmp.hdr.head + BJ_N - i - 1u) % BJ_N;
+            idx = (tmp->hdr.head + BJ_N - i - 1u) % BJ_N;
         } else {
             break;
         }
-        const bj_entry_t *en = &tmp.e[idx];
+        const bj_entry_t *en = &tmp->e[idx];
 
         /* live uptime for the newest entry (i==0) */
         uint32_t run_s = en->run_s;
@@ -390,8 +386,29 @@ int boot_journal_json(char *out, size_t cap)
         off = (size_t)r;
     }
 
-    r = bj_sn(out, cap, off, "]}");
-    if (r < 0) return -1;
+    return bj_sn(out, cap, off, "]}");
+}
 
-    return r;
+int boot_journal_json(char *out, size_t cap)
+{
+    if (!g_ok) {
+        int z = snprintf(out, cap, "{\"boots\":0,\"total_s\":0,\"entries\":[]}");
+        if (z < 0 || (size_t)z >= cap)
+            return -1;
+        return z;
+    }
+
+    /* The HTTP handler answers 500 on this path. */
+    bj_blob_t *tmp = heap_caps_malloc(sizeof(*tmp), MALLOC_CAP_SPIRAM);
+    if (!tmp)
+        return -1;
+
+    xSemaphoreTake(g_mtx, portMAX_DELAY);
+    *tmp = g_st;
+    uint64_t tatb = g_total_at_boot;
+    xSemaphoreGive(g_mtx);
+
+    int n = bj_format(tmp, tatb, out, cap);
+    heap_caps_free(tmp);
+    return n;
 }
