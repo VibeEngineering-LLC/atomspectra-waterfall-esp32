@@ -327,7 +327,7 @@ static void mode_roundtrip(int argc, char **argv) {
 }
 
 /* ─── torn mode ──────────────────────────────────────────────────────── */
-static void torn_case(const char *tag, uint32_t nrows, uint32_t first) {
+static void torn_case(const char *tag, uint32_t nrows, uint32_t first, uint8_t want_code) {
     uint8_t *pack = malloc(WF_V7_PACK_BYTES(CH));
     uint8_t *work = malloc(WF_V7_WORK_BYTES);
     CHECK(pack && work);
@@ -356,13 +356,14 @@ static void torn_case(const char *tag, uint32_t nrows, uint32_t first) {
 
     /* append last row */
     uint32_t last_r = first + nrows - 1;
-    uint8_t code = 0;
-    uint32_t len = wf_v7_pack_row(g_rows + last_r * CH, CH, pack, WF_V7_PACK_BYTES(CH), &code);
+    uint8_t last_code = 0;
+    uint32_t len = wf_v7_pack_row(g_rows + last_r * CH, CH, pack, WF_V7_PACK_BYTES(CH), &last_code);
     CHECK(len > 0);
+    CHECK(last_code == want_code);
     aswf7_row row = {
         .t = INT64_C(17000000000000000) + (int64_t)last_r * INT64_C(50000000),
         .d_us = g_dur[last_r], .session = 42, .seq = last_r,
-        .code = code, .payload = pack, .payload_len = len,
+        .code = last_code, .payload = pack, .payload_len = len,
     };
     CHECK(wf_v7_append_sync(&w, &row, work, WF_V7_WORK_BYTES) == 0);
 
@@ -376,38 +377,27 @@ static void torn_case(const char *tag, uint32_t nrows, uint32_t first) {
     CHECK(full_len == after);
 
     /* test each cut */
-    int recovered = 0, kept = 0;
+    int recovered = 0;
     uint64_t *sums_tmp = calloc(CH, sizeof(uint64_t));
 
     for (long c = before; c <= after; c++) {
         put("torn.aswf", full, c);
-        uint8_t *orig = malloc((size_t)c);
-        memcpy(orig, full, (size_t)c);
 
         bool rec = wf_v7_recover_file("torn.aswf");
         uint64_t want = (c == after) ? nrows : nrows - 1;
 
-        if (!rec) {
-            CHECK(fsize("torn.aswf") == c);
-            long sz;
-            uint8_t *cur = slurp("torn.aswf", &sz);
-            CHECK(sz == c);
-            CHECK(memcmp(cur, orig, (size_t)c) == 0);
-            uint32_t rows = read_check("torn.aswf", first, sums_tmp);
-            CHECK(rows == (uint32_t)want);
-            CHECK(g_last_completed == 0);
-            kept++;
-        } else {
-            uint64_t cnt;
-            CHECK(strict_ok("torn.aswf", &cnt) && cnt == want);
-            uint32_t rows = read_check("torn.aswf", first, sums_tmp);
-            CHECK(rows == (uint32_t)want && g_last_completed);
-            long sz;
-            uint8_t *recd = slurp("torn.aswf", &sz);
-            CHECK(sz >= before);
-            CHECK(memcmp(recd, full, (size_t)before) == 0);
-            recovered++;
-        }
+        CHECK(rec);
+        uint64_t cnt;
+        CHECK(strict_ok("torn.aswf", &cnt) && cnt == want);
+        uint32_t rows = read_check("torn.aswf", first, sums_tmp);
+        CHECK(rows == (uint32_t)want && g_last_rc == 0 && g_last_completed);
+        long sz;
+        uint8_t *recd = slurp("torn.aswf", &sz);
+        CHECK(sz >= before);
+        CHECK(memcmp(recd, full, (size_t)before) == 0);
+        FILE *tf = fopen("rcv.tmp", "rb");
+        CHECK(tf == NULL);
+        recovered++;
 
         /* emulate firmware continuing in a new segment */
         long torn_sz = fsize("torn.aswf");
@@ -432,15 +422,83 @@ static void torn_case(const char *tag, uint32_t nrows, uint32_t first) {
         uint64_t nc;
         CHECK(strict_ok("next.aswf", &nc) && nc == 1);
         CHECK(fsize("torn.aswf") == torn_sz);
-
-        free(orig);
     }
 
-    printf("torn %s: cuts=%ld recovered=%d kept_unchanged=%d lost_whole_rows=0\n",
-           tag, after - before + 1, recovered, kept);
+    printf("torn %s: code=%u cuts=%ld recovered=%d lost_whole_rows=0\n",
+           tag, (unsigned)last_code, after - before + 1, recovered);
+    CHECK(recovered == (int)(after - before + 1));
     printf("PASS torn %s\n", tag);
 }
 
+static void refuse_case(void) {
+    uint8_t *pack = malloc(WF_V7_PACK_BYTES(CH));
+    uint8_t *work = malloc(WF_V7_WORK_BYTES);
+    CHECK(pack && work);
+
+    aswf7_writer w = {0};
+    FILE *f = fopen("refuse_base.aswf", "w+b");
+    CHECK(f != NULL);
+    CHECK(aswf7_create(&w, f, g_json, g_json_len, CH, ASWF7_MASK_APPEND, t_sync, NULL) == 0);
+
+    for (uint32_t r = 200; r <= 239; r++) {
+        uint8_t code = 0;
+        uint32_t len = wf_v7_pack_row(g_rows + r * CH, CH, pack, WF_V7_PACK_BYTES(CH), &code);
+        CHECK(len > 0);
+        CHECK(!wf_v7_rotate_before(&w, len, WF_SEG_MAX_BYTES));
+        aswf7_row row = {
+            .t = INT64_C(17000000000000000) + (int64_t)r * INT64_C(50000000),
+            .d_us = g_dur[r], .session = 42, .seq = r,
+            .code = code, .payload = pack, .payload_len = len,
+        };
+        CHECK(wf_v7_append_sync(&w, &row, work, WF_V7_WORK_BYTES) == 0);
+    }
+
+    fflush(f);
+    aswf7_abort(&w);
+
+    long n;
+    uint8_t *full = slurp("refuse_base.aswf", &n);
+
+    /* find 20th occurrence of "ROW7" */
+    uint32_t oc = 0;
+    long off = -1;
+    for (long i = 0; i <= n - 4; i++) {
+        if (memcmp(full + i, "ROW7", 4) == 0) {
+            oc++;
+            if (oc == 20) { off = i; break; }
+        }
+    }
+    CHECK(off >= 0);
+    CHECK(off + 60 < n);
+    full[off + 60] ^= 0x55;
+
+    /* cut tail: write n-7 bytes */
+    put("refuse.aswf", full, n - 7);
+
+    /* stale temp */
+    put("rcv.tmp", (const uint8_t *)"x", 1);
+
+    /* save a copy of the bytes written */
+    uint8_t *saved = malloc((size_t)(n - 7));
+    CHECK(saved != NULL);
+    memcpy(saved, full, (size_t)(n - 7));
+
+    /* recovery must refuse */
+    CHECK(!wf_v7_recover_file("refuse.aswf"));
+
+    long m;
+    uint8_t *cur = slurp("refuse.aswf", &m);
+    CHECK(m == n - 7 && memcmp(cur, full, (size_t)m) == 0);
+
+    /* temp removed */
+    FILE *tf = fopen("rcv.tmp", "rb");
+    CHECK(tf == NULL);
+
+    free(saved);
+    free(pack);
+    free(work);
+    printf("PASS refuse corrupt+torn: original unchanged\n");
+}
 static void mode_torn(int argc, char **argv) {
     /* load real data */
     uint16_t *real = malloc(64 * CH * sizeof(uint16_t));
@@ -458,9 +516,11 @@ static void mode_torn(int argc, char **argv) {
     CHECK(g_rows && g_dur);
     build_rows(real, total_real);
 
-    /* two torn cases */
-    torn_case("A", 40, 240);
-    torn_case("B", 257, 0);
+    /* torn last row: G64 (A, B across the 256-row block), RAW16 (C); every cut must recover */
+    torn_case("A", 40, 240, 64);
+    torn_case("B", 257, 0, 64);
+    torn_case("C", 32, 320, 2);
+    refuse_case();
 
     /* board recovery check */
     uint16_t *buf = malloc(CH * sizeof(uint16_t));
