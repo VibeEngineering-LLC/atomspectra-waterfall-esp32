@@ -480,6 +480,10 @@ function wfOverlaySize(W,H,sw,sh){var gap=sw>0?10:0,w=Math.floor(0.98*W),slcH=sw
 function wfZoomLayout(W,H,iw,ih,sw,sh,k){var gap=sw>0?10:0,Wd=iw/k,totH=ih/k,slcH=sw>0?Math.min(0.24*H,Wd*sh/sw):0,regionH=H-slcH-gap;return{Wd:Wd,totH:totH,ox:(W-Wd)/2,oy0:(regionH-totH)/2,regionH:regionH,gap:gap,slcH:slcH};}
 /* #AWF-UI-2: подпись тика оси энергий— целое число кэВ без суффикса; тысячи через пробел (единицу рисует drawAxis один раз) */
 function wfAxisNum(v){var r=Math.round(v),a=Math.abs(r).toString().replace(/(\d)(?=(\d{3})+$)/g,"$1 ");return r<0?"−"+a:a;}
+/* P2-2: prepend k history rows before rows[0]: the new baseIndex never goes below 0, because viewBottom<0 means LIVE; shift must be added to every stored absolute index (viewBottom>=0) */
+function wfhPrepend(baseIndex,k){var b=baseIndex-k;return b<0?{b:0,shift:-b}:{b:b,shift:0};}
+/* slider value v = rows behind the newest -> viewBottom (-1 = live), floor of the window = baseIndex+wfhWin(n,h)-1 */
+function wfhSliderBottom(v,lastIdx,baseIndex,n,h){if(!(v>0))return -1;var lo=baseIndex+wfhWin(n,h)-1;var bottom=lastIdx-v;if(bottom<lo)bottom=lo;return bottom>=lastIdx?-1:bottom;}
 /*WFH-MATH-END*/
 var MAXROWS=2048;
 var rows=[];
@@ -1055,7 +1059,7 @@ async function backfillHistory(want){
     rows=hr.concat(rows);
     rowTs=ht.concat(rowTs);
     rowDur=hd.concat(rowDur);
-    baseIndex-=hr.length;
+    var pp=wfhPrepend(baseIndex,hr.length);baseIndex=pp.b;if(viewBottom>=0)viewBottom+=pp.shift;// P2-2: indices stay >=0
     lg(tfmt("log.history",hr.length));
     scheduleDraw();
     return hr.length;
@@ -1602,10 +1606,7 @@ wf.addEventListener("wheel",function(e){
  }
  var sb=document.getElementById("wf-scroll");
  if(sb)sb.addEventListener("input",function(){
-  var lastIdx=baseIndex+rows.length-1;
-  var v=parseInt(sb.value)||0;
-  if(v<=0){viewBottom=-1;}
-  else{var win=wfhWin(rows.length,WFHd);var lo=baseIndex+win-1;var bottom=lastIdx-v;if(bottom<lo)bottom=lo;viewBottom=(bottom>=lastIdx)?-1:bottom;}   // #UI-4: пол окна = WFHd → нет пустых строк сверху
+  viewBottom=wfhSliderBottom(parseInt(sb.value)||0,baseIndex+rows.length-1,baseIndex,rows.length,WFHd);   // #UI-4: пол окна = WFHd; P2-2: one formula, tested in test/web/wf_history_scroll_test.mjs
   draw();
  });
  var savedPal="Inferno";

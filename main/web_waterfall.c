@@ -532,14 +532,11 @@ static esp_err_t h_history(httpd_req_t *req) {
         }
     }
 
-    /* 3. Subtract ring rows already in memory */
+    /* 3. "rows" is already the flash-row count the page still needs (it asks 256 minus
+     * the rows /window gave it); ring rows are excluded below by skip_ring, so they are
+     * not subtracted here a second time (release gate P2-1). */
     wf_status_t s;
     spectrogram_get_status(&s);
-    if (s.ring_count >= want) {
-        want = 0;
-    } else {
-        want -= s.ring_count;
-    }
 
     /* 4. Acquire IO gate */
     if (!http_io_gate_enter_or_503(req)) return ESP_OK;
