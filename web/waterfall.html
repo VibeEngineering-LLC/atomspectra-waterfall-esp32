@@ -151,6 +151,7 @@ nav a,nav span{ padding:12px 10px; }
 <span class="ind" id="diskwrap" data-i18n-title="lbl.disk_title" title="Файл, в который идёт запись стрима (браузер показывает только имя, не путь к папке)" style="display:none"><span data-i18n="lbl.disk">&#128190; Диск:</span> <b id="disktxt">—</b></span>
 <span class="ind" id="segwrap" data-i18n-title="lbl.seg_title" title="Завершённые сегменты водопада на Flash платы (единица автономной записи и забора)"><span data-i18n="lbl.seg">&#128190; Сегменты</span> <b id="segtxt">0</b><span id="seglost" class="err" style="margin-left:6px;display:none"></span><span id="segevict" class="warn" style="margin-left:6px;display:none"></span></span>
 </div>
+<details class="help" style="margin-top:6px"><summary data-i18n="seglist.title">Сегменты на флеше</summary><div id="segList" style="overflow-x:auto;font-size:12px">&mdash;</div></details>
 </section>
 
 <section class="panel">
@@ -276,6 +277,9 @@ var DICT={
   "pal.title":"Цветовая палитра",
   "log.ws_open":"WS подключён","log.ws_closed":"WS закрыт, переподключение…",
   "log.backfill":"backfill: %1 строк, first #%2","log.backfill_err":"backfill err: ",
+  "log.history":"с флеша: %1 строк","log.history_err":"флеш-история: ошибка ",
+  "seglist.title":"Сегменты на флеше","seglist.start":"Начало","seglist.rows":"Строк","seglist.size":"Размер","seglist.state":"Состояние",
+  "seglist.kb":"КБ","seglist.open":"открыт (пишется)","seglist.closed":"закрыт","seglist.damaged":"не закрыт","seglist.dl":"Скачать","seglist.empty":"сегментов нет","seglist.err":"список недоступен",
   "log.disk_write_err":"диск: write err ","log.disk_start_fsa":"диск: запись начата → %1 (потоковая)",
   "log.disk_fsa_fail":"диск: FSA fail (%1), переключаюсь в режим ОЗУ-буфера",
   "log.disk_start_ram":"диск: запись начата → %1 (буфер ОЗУ, скачается на «Стоп»)",
@@ -337,6 +341,9 @@ var DICT={
   "hud.rows":"rows:","hud.bottom":"bottom:","hud.norm":"norm:","hud.x":"X:","hud.live":"LIVE",
   "pal.title":"Colour palette",
   "log.ws_open":"WS connected","log.ws_closed":"WS closed, reconnecting…",
+  "log.history":"from flash: %1 rows","log.history_err":"flash history error: ",
+  "seglist.title":"Segments on flash","seglist.start":"Start","seglist.rows":"Rows","seglist.size":"Size","seglist.state":"State",
+  "seglist.kb":"KB","seglist.open":"open (recording)","seglist.closed":"closed","seglist.damaged":"not closed","seglist.dl":"Download","seglist.empty":"no segments","seglist.err":"list unavailable",
   "log.backfill":"backfill: %1 rows, first #%2","log.backfill_err":"backfill err: ",
   "log.disk_write_err":"disk: write err ","log.disk_start_fsa":"disk: recording started → %1 (streaming)",
   "log.disk_fsa_fail":"disk: FSA fail (%1), switching to RAM-buffer mode",
@@ -477,6 +484,7 @@ function wfAxisNum(v){var r=Math.round(v),a=Math.abs(r).toString().replace(/(\d)
 var MAXROWS=2048;
 var rows=[];
 var baseIndex=0;
+var rowTs=[], rowDur=[];   // 1.2.44: per-row end time (unix s) and duration (s) for flash-history rows; 0 = live ring row
 var calib=null, serial="", intervalSec=5, startedAt=0;
 /* #AWF-12b F2 (release-gate-1.2.28-code.md): единый признак "калибровка
    задана" — см. web/index.html (та же логика, продублирована — страницы
@@ -906,10 +914,10 @@ wf.parentNode.addEventListener("mousemove",function(e){
 wf.parentNode.addEventListener("mouseleave",function(){slcHoverLi=-1;slcCursorCh=-1;cursorY=-1;slcCursorInDark=false;draw();});
 
 function pushRow(u16){
- rows.push(u16);
- if(rows.length>MAXROWS){rows.shift();baseIndex++;}
+ rows.push(u16);rowTs.push(0);rowDur.push(0);
+ if(rows.length>MAXROWS){rows.shift();rowTs.shift();rowDur.shift();baseIndex++;}
 }
-function clearRows(){rows=[];baseIndex=0;viewBottom=-1;normMax=64;}
+function clearRows(){rows=[];rowTs=[];rowDur=[];baseIndex=0;viewBottom=-1;normMax=64;}
 
 /* #PERF-3: rAF coalesce — at most one full HiDPI draw() per display frame */
 var drawDirty=false, drawRaf=0;
@@ -938,13 +946,124 @@ async function backfill(){
   clearRows(); baseIndex=first;
   var base=20;
   for(var i=0;i<nr;i++){
-   rows.push(new Uint16Array(ab.slice(base+i*ch*2, base+(i+1)*ch*2)));
+   rows.push(new Uint16Array(ab.slice(base+i*ch*2, base+(i+1)*ch*2)));rowTs.push(0);rowDur.push(0);
   }
   lg(tfmt("log.backfill",nr,first));
+  await backfillHistory(256-nr);   // 1.2.44: after reboot/OTA the ring is empty, older rows come from flash
   scheduleDraw();
  }catch(e){lg(t("log.backfill_err")+e);}
 }
 
+var segListKey="";
+
+async function loadSegList(){
+  var box=document.getElementById("segList"); if(!box)return;
+  var a;
+  try{
+    var r=await fetch("/api/waterfall/segments");
+    a=await r.json();
+  }catch(_e){
+    box.textContent=t("seglist.err"); return;
+  }
+  // sort a copy by idx descending
+  a=a.slice().sort(function(x,y){return y.idx-x.idx;});
+  if(!a.length){ box.textContent=t("seglist.empty"); return; }
+  // build table via DOM methods only
+  var table=document.createElement("table");
+  table.className="seglist";
+  var thead=document.createElement("thead");
+  var htr=document.createElement("tr");
+  [t("seglist.start"),t("seglist.rows"),t("seglist.size"),t("seglist.state"),""]
+    .forEach(function(txt){
+      var th=document.createElement("th");
+      th.textContent=txt;
+      htr.appendChild(th);
+    });
+  thead.appendChild(htr);
+  table.appendChild(thead);
+  var tbody=document.createElement("tbody");
+  // forEach captures e per iteration for the download button closure
+  a.forEach(function(e){
+    var tr=document.createElement("tr");
+    var c1=document.createElement("td");
+    c1.textContent=e.started_at?new Date(e.started_at*1000).toLocaleString():"\u2014";
+    tr.appendChild(c1);
+    var c2=document.createElement("td");
+    c2.textContent=String(e.rows);
+    tr.appendChild(c2);
+    var c3=document.createElement("td");
+    c3.textContent=(e.bytes/1024).toFixed(1)+" "+t("seglist.kb");
+    tr.appendChild(c3);
+    var c4=document.createElement("td");
+    c4.textContent=!e.finalized?t("seglist.open"):(e.clean===false?t("seglist.damaged"):t("seglist.closed"));
+    tr.appendChild(c4);
+    var c5=document.createElement("td");
+    if(e.finalized){
+      var btn=document.createElement("button");
+      btn.className="btn sm";
+      btn.textContent=t("seglist.dl");
+      btn.onclick=function(){
+        window.heavyDownload(
+          "/api/waterfall/segment?name="+encodeURIComponent(e.name),
+          e.name
+        ).catch(function(err){ lg(String(err)); });
+      };
+      c5.appendChild(btn);
+    }
+    tr.appendChild(c5);
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+  box.textContent="";
+  box.appendChild(table);
+}
+
+function segListMaybe(s){
+  var k=(s.total_rows||0)+"/"+(s.flash_rows||0)+"/"+(s.seg_count||0);
+  if(k!==segListKey){ segListKey=k; loadSegList(); }
+}
+
+async function backfillHistory(want){
+  if(!(want>0))return 0;
+  try{
+    var hf=window.heavyFetch||fetch;
+    if(!csrfToken)await loadCsrf();
+    var r=await hf.call(window,"/api/waterfall/history?rows="+want,{headers:{"X-CSRF-Token":csrfToken}});
+    if(!r.ok)return 0;
+    var ab=await r.arrayBuffer();
+    if(ab.byteLength<12)return 0;
+    var dv=new DataView(ab);
+    // verify 4-char magic
+    var magic=String.fromCharCode(dv.getUint8(0),dv.getUint8(1),dv.getUint8(2),dv.getUint8(3));
+    if(magic!=="ASWH")return 0;
+    var ch=dv.getUint32(4,true);
+    var n=dv.getUint32(8,true);
+    // channel mismatch guard
+    if(ch!==CH && rows.length>0)return 0;
+    if(rows.length===0)CH=ch;
+    var rs=16+ch*2;
+    var cnt=Math.min(n,Math.floor((ab.byteLength-12)/rs));
+    var hr=[],ht=[],hd=[];
+    for(var i=0;i<cnt;i++){
+      var off=12+i*rs;
+      var end=dv.getUint32(off,true);
+      var dur=dv.getUint32(off+4,true);
+      hr.push(new Uint16Array(ab.slice(off+16,off+16+ch*2)));
+      ht.push(end);
+      hd.push(dur);
+    }
+    rows=hr.concat(rows);
+    rowTs=ht.concat(rowTs);
+    rowDur=hd.concat(rowDur);
+    baseIndex-=hr.length;
+    lg(tfmt("log.history",hr.length));
+    scheduleDraw();
+    return hr.length;
+  }catch(e){
+    lg(t("log.history_err")+e);
+    return 0;
+  }
+}
 function connectWS(){
  var proto=location.protocol==="https:"?"wss:":"ws:";
  ws=new WebSocket(proto+"//"+location.host+"/ws/waterfall");
@@ -1047,6 +1166,7 @@ async function refreshStatus(){
   // кольцом keep-last при заполнении Flash, информационно). Раньше оба события
   // шли в одно поле seg_dropped и их было нельзя различить (см. P-016).
   document.getElementById("segtxt").textContent=(s.seg_count||0);
+  segListMaybe(s);   // 1.2.44: refresh the flash segment list on a new row or a closed file
   var sl=document.getElementById("seglost");
   if(s.seg_lost>0){sl.style.display="";sl.textContent=t("seg.lost").replace("%1",s.seg_lost);}
   else{sl.style.display="none";}
@@ -1777,10 +1897,12 @@ window.openZoomOverlay=function(sourcesFn,opts){
     var c=chLo+Math.floor(fx*span);
     var row=rows[li];
     var cnt=(c<row.length)?row[c]:0;
-    var cps=(intervalSec>0)?(cnt/intervalSec):0;
+    var rt=rowTs[li]||0, rd=rowDur[li]||intervalSec;
+    var cps=(rd>0)?(cnt/rd):0;
     var eStr=calib?(ch2kev(c).toFixed(1)+" "+t("opt.kev")):("ch "+c);
     var tStr;
-    if(startedAt>0){tStr=fmtTimeOfDay(new Date((startedAt+gIdx*intervalSec)*1000));}
+    if(rt>0){tStr=fmtTimeOfDay(new Date(rt*1000));}
+    else if(startedAt>0){tStr=fmtTimeOfDay(new Date((startedAt+gIdx*intervalSec)*1000));}
     else{var es=gIdx*intervalSec;tStr="+"+Math.floor(es/60)+"m "+(es%60)+"s";}
     return "CPS "+cps.toFixed(2)+"\nE "+eStr+"\nt "+tStr;
    }
