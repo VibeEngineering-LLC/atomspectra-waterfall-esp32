@@ -204,6 +204,8 @@ static esp_err_t handle_status(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "tcp_client", tcp_bridge_client_connected());
     // AWF-1 (#3): ФС отформатирована при этой загрузке — видимость сброса flash.
     cJSON_AddBoolToObject(root, "fs_formatted", spectrum_fs_was_formatted());
+    cJSON_AddStringToObject(root, "fs_state", spectrum_fs_state());   // F01: ok/formatted/mount_failed/format_failed
+    cJSON_AddStringToObject(root, "fs_error", spectrum_fs_error());
     // AWF-4: версия/раздел — UI опрашивает /api/status после OTA-заливки,
     // чтобы показать новую версию/раздел без /api/system (там fw_version уже
     // был, handle_system, #FW-28; здесь — тот же app_desc, для той же цели).
@@ -2169,6 +2171,8 @@ static esp_err_t handle_system(httpd_req_t *req)
     }
     cJSON_AddNumberToObject(root, "flash_total", (double)s_fs_total);
     cJSON_AddNumberToObject(root, "flash_used", (double)s_fs_used);
+    cJSON_AddStringToObject(root, "fs_state", spectrum_fs_state());   // F01
+    cJSON_AddStringToObject(root, "fs_error", spectrum_fs_error());
     wifi_ap_record_t ap;
     if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
         cJSON_AddNumberToObject(root, "rssi", ap.rssi);
