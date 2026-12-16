@@ -147,6 +147,7 @@ nav a,nav span{ padding:12px 10px; }
 <span class="ind"><span data-i18n="lbl.rec_time">&#9201; Время записи:</span> <b id="rectime">00:00:00</b></span>
 <span class="ind" data-i18n-title="lbl.ring_title" title="live-окно в PSRAM — последние строки. Забор сегментов его не опустошает."><span data-i18n="lbl.ring">Кольцо ОЗУ</span> <b id="ringtxt">0/0</b><span class="bar"><i id="ringfi" style="width:0%;background:var(--accent)"></i></span></span>
 <span class="ind" id="flashwrap" data-i18n-title="lbl.flash_title" title="занятость флэш-памяти платы"><span data-i18n="lbl.flash">Flash</span> <b id="flashtxt">—</b><span class="bar"><i id="flashfi" style="width:0%;background:var(--accent)"></i></span></span>
+<span class="ind" id="writeDiag" hidden></span>
 <span class="ind" id="diskwrap" data-i18n-title="lbl.disk_title" title="Файл, в который идёт запись стрима (браузер показывает только имя, не путь к папке)" style="display:none"><span data-i18n="lbl.disk">&#128190; Диск:</span> <b id="disktxt">—</b></span>
 <span class="ind" id="segwrap" data-i18n-title="lbl.seg_title" title="Завершённые сегменты водопада на Flash платы (единица автономной записи и забора)"><span data-i18n="lbl.seg">&#128190; Сегменты</span> <b id="segtxt">0</b><span id="seglost" class="err" style="margin-left:6px;display:none"></span><span id="segevict" class="warn" style="margin-left:6px;display:none"></span></span>
 </div>
@@ -1005,6 +1006,17 @@ async function refreshStatus(){
   document.getElementById("bStart").disabled=s.recording;
   document.getElementById("bStop").disabled=!s.recording;
   wfStat=s;
+  var writeDiag=document.getElementById("writeDiag");
+  if(writeDiag){
+   writeDiag.hidden=s.write_last_us===undefined;
+   if(!writeDiag.hidden){
+    var en=document.documentElement.lang==="en";
+    var ms=[s.write_last_us,s.write_mean_us,s.write_max_us].map(function(x){return ((x||0)/1000).toFixed(1);});
+    writeDiag.textContent=(en?"Write last/mean/max ":"Запись посл./сред./макс. ")+ms.join("/")+
+      (en?" ms · write/sync errors ":" мс · ошибки записи/fsync ")+
+      (s.write_errors||0)+"/"+(s.fsync_errors||0)+(en?" · open at boot ":" · незакрытых при старте ")+(s.unclosed_at_start||0);
+   }
+  }
   // #FW-21: «Время записи» = elapsed_sec с платы (монотонные часы, не зависит от
   // NTP/started_at). Клиент лишь запоминает свежее число + метку Date.now() для
   // плавного секундного тика между поллами. F5 НЕ сбрасывает: значение живёт на

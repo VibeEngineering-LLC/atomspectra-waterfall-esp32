@@ -456,7 +456,9 @@ def one_pass(host, out_dir, stitcher):
     pending = sorted([s for s in segs if s.get("finalized")], key=lambda s: int(s["idx"]))
     got = skipped = failed = rows_total = 0
     for seg in pending:
-        if stitcher:
+        # The legacy stitch output cannot represent ASWF 7 recording checkpoints.
+        # Keep the raw segment durably on disk before using the existing delete ACK.
+        if stitcher and seg.get("format") != 7:
             r, rows, gap, diag = fetch_one_stitch(host, stitcher, seg, token)
         else:
             r = fetch_one_filemode(host, out_dir, seg, token)

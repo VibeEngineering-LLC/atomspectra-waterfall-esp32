@@ -8,7 +8,7 @@ static wf6_blob_t     s_blob;            /* in-memory copy of NVS blob "wf_seg" 
 static uint16_t       s_pending_flags;   /* row bits to carry into next ring row */
 static bool           s_carry_reset;     /* device-reset seen on a skipped zero row */
 static uint32_t       s_open_row_seq;    /* row_seq that opens a new segment */
-static uint32_t       s_seg_rec_session, s_seg_hdr_crc, s_seg_first_seq, s_seg_last_seq;
+static uint32_t       s_seg_rec_session, s_seg_first_seq, s_seg_last_seq;
 static uint32_t       s_seg_sat_rows, s_seg_sat_lost, s_seg_close_flags;
 static uint32_t       s_sat_rows, s_sat_lost_total, s_tail_lost, s_resync_no_row;
 static uint32_t       s_seg_evicted_delivered, s_cleared_segs;
@@ -133,27 +133,6 @@ static void v6_seg_reset(void)
 
 /* ---- trailer ---- */
 
-static bool v6_trailer_write(FILE *f)
-{
-    time_t now = time(NULL);
-    aswf6_trailer_t t = {
-        .rows           = s_seg_rows,
-        .row_seq_first  = s_seg_first_seq,
-        .row_seq_last   = s_seg_last_seq,
-        .seg_seq        = s_seg_seq,
-        .rec_session    = s_seg_rec_session,
-        .hdr_crc32      = s_seg_hdr_crc,
-        .sat_rows       = s_seg_sat_rows,
-        .sat_lost_total = s_seg_sat_lost,
-        .rows_lost_in   = 0,
-        .seg_flags      = s_seg_close_flags,
-        .saved_at       = now >= (time_t)WF_SANE_EPOCH ? (uint32_t)now : 0,
-    };
-    uint8_t b[ASWF6_TRAILER];
-    aswf6_trailer_pack(b, &t);
-    return fwrite(b, 1, sizeof(b), f) == sizeof(b);
-}
-
 /* ---- finalize ---- */
 
 static void v6_seg_finalized(uint32_t fin_err)
@@ -165,28 +144,6 @@ static void v6_seg_finalized(uint32_t fin_err)
 }
 
 /* ---- row packing & accounting ---- */
-
-static void v6_row_pack(uint8_t *pack, const uint8_t *spectrum,
-                        uint16_t dur, float temp, float dose,
-                        const wf_row_meta_t *m, uint32_t g)
-{
-    memcpy(pack, spectrum, ASWF6_SPECTRUM);
-    float nanv = __builtin_nanf("");
-    aswf6_row_t r = {
-        .duration     = dur,
-        .timestamp    = m->ts,
-        .latitude     = nanv,
-        .longitude    = nanv,
-        .dose_rate    = dose,
-        .temperature  = temp,
-        .rec_session  = s_v6.rec_session,
-        .row_seq      = g,
-        .row_flags    = (uint16_t)(m->flags | wf6_writer_flags(&s_v6, g)),
-        .sat_ch       = m->sat_ch,
-        .sat_lost     = m->sat_lost,
-    };
-    aswf6_row_tail(pack + ASWF6_SPECTRUM, pack, &r);
-}
 
 static void v6_row_account(const wf_row_meta_t *m, uint32_t g)
 {
@@ -234,24 +191,6 @@ static void v6_resync_no_row(void)
     s_resync_no_row++;
     s_pending_flags |= ASWF6_F_RESYNC_BEFORE;
     UNLOCK();
-}
-
-/* ---- baseline CRC ---- */
-
-static uint32_t v6_baseline_crc(void)
-{
-    if (s_baseline)
-        return aswf6_crc32((const uint8_t *)s_baseline, WF_BASELINE_BYTES);
-    /* all-zero baseline: compute CRC in 256-byte chunks */
-    static const uint8_t zero[256] = {0};
-    uint32_t crc = 0xFFFFFFFF;
-    size_t   rem = WF_BASELINE_BYTES;
-    while (rem > 0) {
-        size_t chunk = rem < sizeof(zero) ? rem : sizeof(zero);
-        crc = aswf6_crc32_upd(crc, zero, chunk);
-        rem -= chunk;
-    }
-    return crc ^ 0xFFFFFFFF;
 }
 
 /* ---- public ring-row reader ---- */

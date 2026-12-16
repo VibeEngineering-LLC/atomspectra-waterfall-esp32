@@ -10,6 +10,7 @@
 #include "wf_export_plan.h"   // #FW-19 (sweep-A): экспорт n42 полной истории (host-pure)
 #include "wf_write_plan.h"    // WF_STATUS_BUF
 #include "wf_v6_plan.h"       // ASWF v6: строка/шапка/трейлер, export
+#include "wf_v7_read.h"
 #include "wf_seg_pin.h"       // #REC-12 (sweep-A): WF_PIN_NONE для pull-пина h_segment
 #include "esp_http_server.h"
 #include "esp_heap_caps.h"
@@ -178,6 +179,10 @@ static esp_err_t h_status(httpd_req_t *req)
         "\"status_ver\":6,\"rec_session\":%" PRIu32 ",\"row_seq_next\":%" PRIu32 ",\"rows_lost\":%" PRIu32 ",\"seg_open_fail\":%" PRIu32 ","
         "\"fin_err\":%" PRIu32 ",\"sat_rows\":%" PRIu32 ",\"sat_lost\":%" PRIu32 ",\"tail_lost\":%" PRIu32 ","
         "\"resync_no_row\":%" PRIu32 ",\"seg_evicted_delivered\":%" PRIu32 ",\"cleared_segs\":%" PRIu32 ","
+        "\"write_last_us\":%" PRIu64 ",\"write_mean_us\":%" PRIu64 ",\"write_max_us\":%" PRIu64 ","
+        "\"phase_us\":[%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "],"
+        "\"phase_max_us\":[%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "],"
+        "\"write_errors\":%" PRIu32 ",\"fsync_errors\":%" PRIu32 ",\"unclosed_at_start\":%" PRIu32 ","
         "\"channels\":%d}",
         s.recording ? "true" : "false", s.persist ? "true" : "false",
         s.flash_full ? "true" : "false", s.ready ? "true" : "false",
@@ -189,6 +194,10 @@ static esp_err_t h_status(httpd_req_t *req)
         s.rec_session, s.total_rows, s.rows_lost, s.seg_open_fail,
         s.fin_err, s.sat_rows, s.sat_lost, s.tail_lost,
         s.resync_no_row, s.seg_evicted_delivered, s.cleared_segs,
+        s.write_last_us, s.write_mean_us, s.write_max_us,
+        s.phase_us[0], s.phase_us[1], s.phase_us[2], s.phase_us[3], s.phase_us[4],
+        s.phase_max_us[0], s.phase_max_us[1], s.phase_max_us[2], s.phase_max_us[3], s.phase_max_us[4],
+        s.write_errors, s.fsync_errors, s.unclosed_at_start,
         WF_CHANNELS);
     if (n < 0 || n >= (int)sizeof(buf)) {   // ASWF v6: усечённый JSON не отдаём
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "status too long");
@@ -459,12 +468,15 @@ static esp_err_t h_export_aswf(httpd_req_t *req)
 static bool n42_emit_meas(httpd_req_t *req, char *acc, uint32_t id, int64_t start,
                           uint32_t dur, bool have_cal, const uint16_t *row)
 {
-    char tbuf[40]; struct tm tmv; time_t ts = (time_t)start;
-    gmtime_r(&ts, &tmv);
-    strftime(tbuf, sizeof(tbuf), "%Y-%m-%dT%H:%M:%SZ", &tmv);
+    char date[96] = {0}, tbuf[40];
+    struct tm tmv;
+    time_t ts = (time_t)start;
+    if (start != INT64_MIN && gmtime_r(&ts, &tmv) &&
+        strftime(tbuf, sizeof(tbuf), "%Y-%m-%dT%H:%M:%SZ", &tmv))
+        snprintf(date, sizeof(date), "    <StartDateTime>%s</StartDateTime>\n", tbuf);
     int n = snprintf(acc, WF_N42_ACC,
-        "  <RadMeasurement id=\"m-%" PRIu32 "\">\n    <MeasurementClassCode>Foreground</MeasurementClassCode>\n    <StartDateTime>%s</StartDateTime>\n    <RealTimeDuration>PT%" PRIu32 "S</RealTimeDuration>\n    <Spectrum id=\"m-%" PRIu32 "-s-1\" radDetectorInformationReference=\"det-1\"%s>\n      <LiveTimeDuration>PT%" PRIu32 "S</LiveTimeDuration>\n      <ChannelData compressionCode=\"CountedZeroes\">",
-        id, tbuf, dur, id, have_cal ? " energyCalibrationReference=\"ecal-1\"" : "", dur);
+        "  <RadMeasurement id=\"m-%" PRIu32 "\">\n    <MeasurementClassCode>Foreground</MeasurementClassCode>\n%s    <RealTimeDuration>PT%" PRIu32 "S</RealTimeDuration>\n    <Spectrum id=\"m-%" PRIu32 "-s-1\" radDetectorInformationReference=\"det-1\"%s>\n      <LiveTimeDuration>PT%" PRIu32 "S</LiveTimeDuration>\n      <ChannelData compressionCode=\"CountedZeroes\">",
+        id, date, dur, id, have_cal ? " energyCalibrationReference=\"ecal-1\"" : "", dur);
     if (httpd_resp_send_chunk(req, acc, n) != ESP_OK) return false;
     int off = 0; bool first = true; uint32_t i = 0;
     while (i < WF_CHANNELS) {
@@ -496,6 +508,26 @@ typedef struct {
     uint32_t     skipped;     /* segments/rows that disappeared before being read (logged at the end) */
 } n42_exp_t;
 
+static int n42_stream_v7(n42_exp_t *x, FILE *f, wf_v7_cursor_t *v7)
+{
+    for (;;) {
+        if (!http_io_gate_enter_wait(HTTP_GATE_WAIT_MS)) return 0;
+        wf_v7_record_t row;
+        int rc = wf_v7_read_next(f, v7, (uint16_t *)x->rowbuf, WF_CHANNELS, &row);
+        http_io_gate_leave();
+        if (rc <= 0) {
+            if (rc < 0) x->skipped++;
+            return 1;
+        }
+        uint64_t sec = row.duration_us / 1000000u;
+        uint32_t dur = sec > UINT32_MAX ? UINT32_MAX : (uint32_t)sec;
+        int64_t start = row.end_ticks == INT64_MIN ? INT64_MIN :
+                        row.end_ticks / 10000000 - (int64_t)dur;
+        if (!n42_emit_meas(x->req, x->acc, x->id++, start, dur, false,
+                           (const uint16_t *)x->rowbuf)) return 0;
+    }
+}
+
 /* Поток одного сегмента с флеш-памяти */
 static int n42_stream_segment(n42_exp_t *x, uint32_t idx)
 {
@@ -522,7 +554,18 @@ static int n42_stream_segment(n42_exp_t *x, uint32_t idx)
     if (!f) { x->skipped++; goto cleanup; }
 
     uint8_t magic[4]; uint32_t hlen_le = 0;
-    if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "ASWF", 4) != 0) { x->skipped++; goto cleanup_close; }
+    if (fread(magic, 1, 4, f) != 4) { x->skipped++; goto cleanup_close; }
+    if (!memcmp(magic, "ASW7", 4)) {
+        wf_v7_cursor_t v7;
+        if (!wf_v7_read_open(f, &v7) || v7.channels != WF_CHANNELS) {
+            x->skipped++; goto cleanup_close;
+        }
+        http_io_gate_leave();
+        gate = false;
+        res = n42_stream_v7(x, f, &v7);
+        goto cleanup_close;
+    }
+    if (memcmp(magic, "ASWF", 4)) { x->skipped++; goto cleanup_close; }
     uint8_t hl_bytes[4];
     if (fread(hl_bytes, 1, 4, f) != 4) { x->skipped++; goto cleanup_close; }
     hlen_le = (uint32_t)hl_bytes[0] | ((uint32_t)hl_bytes[1] << 8) | ((uint32_t)hl_bytes[2] << 16) | ((uint32_t)hl_bytes[3] << 24);
@@ -847,18 +890,18 @@ static esp_err_t h_segments(httpd_req_t *req)
         char fe_s[8];
         if (reg[i].clean) snprintf(fe_s, sizeof(fe_s), "%u", (unsigned)reg[i].fin_err);
         else              snprintf(fe_s, sizeof(fe_s), "null");
-        char line[256];
+        char line[288];
         int n = snprintf(line, sizeof(line),
                         "%s{\"name\":\"seg_%05" PRIu32 ".aswf\",\"idx\":%" PRIu32 ","
                         "\"bytes\":%ld,\"rows\":%ld,\"finalized\":%s,"
-                        "\"seg_seq\":%s,\"started_at\":%s,\"clean\":%s,\"fin_err\":%s}",
+                        "\"seg_seq\":%s,\"started_at\":%s,\"clean\":%s,\"fin_err\":%s,\"format\":%u}",
                         i ? "," : "", idx, idx, bytes, rows,
-                        finalized ? "true" : "false", seq_s, sat_s, clean_s, fe_s);
+                        finalized ? "true" : "false", seq_s, sat_s, clean_s, fe_s,
+                        reg[i].format == 7 ? 7u : 6u);
         /* snprintf возвращает ЖЕЛАЕМУЮ длину: без этого зажима при усечении в сеть ушло бы
            больше байт, чем есть в буфере (чтение за его границей). Сейчас максимум ~157 Б
            при предельных значениях, но буфер уменьшен с 512 до 256 — запас сократился. */
-        if (n < 0) continue;
-        if (n >= (int)sizeof(line)) n = (int)sizeof(line) - 1;
+        if (n < 0 || n >= (int)sizeof(line)) { free(reg); return ESP_FAIL; }
         if (httpd_resp_send_chunk(req, line, n) != ESP_OK) { free(reg); return ESP_FAIL; }
     }
     free(reg);
