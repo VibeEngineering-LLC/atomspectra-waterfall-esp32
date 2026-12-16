@@ -11,6 +11,7 @@
 #include "wf_write_plan.h"    // WF_STATUS_BUF
 #include "wf_v6_plan.h"       // ASWF v6: строка/шапка/трейлер, export
 #include "wf_v7_read.h"
+#include "wf_history.h"   /* 1.2.44: /api/waterfall/history — flash rows older than the RAM ring */
 #include "wf_seg_pin.h"       // #REC-12 (sweep-A): WF_PIN_NONE для pull-пина h_segment
 #include "esp_http_server.h"
 #include "esp_heap_caps.h"
@@ -460,6 +461,174 @@ static esp_err_t h_export_aswf(httpd_req_t *req)
     if (sp) free(sp);
     http_io_gate_leave();
     return ok ? ESP_OK : ESP_FAIL;
+}
+typedef struct { httpd_req_t *req; bool head_sent; bool fail; uint32_t planned; } wf_hist_ctx_t;
+
+/* Pin a segment for reading; returns true on success. */
+static bool hist_pin(void *ctx, uint32_t idx) {
+    (void)ctx;
+    return spectrogram_seg_pin_read(idx);
+}
+
+/* Release a previously pinned segment. */
+static void hist_unpin(void *ctx, uint32_t idx) {
+    (void)ctx;
+    spectrogram_seg_unpin_read(idx);
+}
+
+/* Emit one record: 16-byte LE header + row payload. */
+static bool hist_emit(void *ctx, const wf_v7_record_t *rec, const uint16_t *row) {
+    wf_hist_ctx_t *c = (wf_hist_ctx_t *)ctx;
+    httpd_req_t *req = c->req;
+
+    /* Build 16-byte little-endian record header */
+    uint8_t h[16];
+    uint32_t end_sec = (rec->end_ticks == INT64_MIN || rec->end_ticks < 0)
+                       ? 0u
+                       : (uint32_t)(rec->end_ticks / 10000000LL);
+    uint32_t dur_sec = (rec->duration_us > (uint64_t)UINT32_MAX * 1000000ULL)
+                       ? UINT32_MAX
+                       : (uint32_t)(rec->duration_us / 1000000ULL);
+    uint32_t session = rec->session;
+    uint32_t seq     = rec->seq;
+    memcpy(&h[0],  &end_sec, 4);
+    memcpy(&h[4],  &dur_sec, 4);
+    memcpy(&h[8],  &session, 4);
+    memcpy(&h[12], &seq,     4);
+
+    if (httpd_resp_send_chunk(req, (const char *)h, sizeof(h)) != ESP_OK) {
+        c->fail = true;
+        return false;
+    }
+
+    /* Send row bytes in chunks of at most 8192 */
+    const uint8_t *rb = (const uint8_t *)row;
+    uint32_t off = 0;
+    while (off < WF_ROW_BYTES) {
+        uint32_t len = (WF_ROW_BYTES - off > 8192u) ? 8192u : (WF_ROW_BYTES - off);
+        if (httpd_resp_send_chunk(req, (const char *)&rb[off], len) != ESP_OK) {
+            c->fail = true;
+            return false;
+        }
+        off += len;
+    }
+    return true;
+}
+
+/* HTTP handler: streams history rows in binary format. */
+static esp_err_t h_history(httpd_req_t *req) {
+    /* 1. CSRF guard */
+    if (!web_csrf_check(req)) return ESP_FAIL;
+
+    /* 2. Parse "rows" query param; default 256, clamp 1..256 */
+    uint32_t want = 256;
+    char qs[32];
+    if (httpd_req_get_url_query_str(req, qs, sizeof(qs)) == ESP_OK) {
+        char qv[12];
+        if (httpd_query_key_value(qs, "rows", qv, sizeof(qv)) == ESP_OK) {
+            want = strtoul(qv, NULL, 10);
+            if (want < 1)   want = 1;
+            if (want > 256) want = 256;
+        }
+    }
+
+    /* 3. Subtract ring rows already in memory */
+    wf_status_t s;
+    spectrogram_get_status(&s);
+    if (s.ring_count >= want) {
+        want = 0;
+    } else {
+        want -= s.ring_count;
+    }
+
+    /* 4. Acquire IO gate */
+    if (!http_io_gate_enter_or_503(req)) return ESP_OK;
+
+    /* 5. Allocate working buffers (PSRAM first, heap fallback) */
+    wf_seg_reg_t *reg  = heap_caps_malloc(sizeof(wf_seg_reg_t) * WF_SEG_REG_MAX, MALLOC_CAP_SPIRAM);
+    if (!reg) reg = malloc(sizeof(wf_seg_reg_t) * WF_SEG_REG_MAX);
+
+    wf_hist_seg_t *segs = NULL;
+    if (reg) {
+        segs = heap_caps_malloc(sizeof(wf_hist_seg_t) * WF_SEG_REG_MAX, MALLOC_CAP_SPIRAM);
+        if (!segs) segs = malloc(sizeof(wf_hist_seg_t) * WF_SEG_REG_MAX);
+    }
+
+    uint16_t *buf = NULL;
+    if (reg && segs) {
+        buf = heap_caps_malloc(WF_ROW_BYTES, MALLOC_CAP_SPIRAM);
+        if (!buf) buf = malloc(WF_ROW_BYTES);
+    }
+
+    if (!reg || !segs || !buf) {
+        if (reg)  heap_caps_free(reg);
+        if (segs) heap_caps_free(segs);
+        if (buf)  heap_caps_free(buf);
+        http_io_gate_leave();
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom");
+        return ESP_FAIL;
+    }
+
+    /* 6. Snapshot segment registry */
+    int n = spectrogram_seg_registry_snapshot(reg, WF_SEG_REG_MAX);
+    if (n < 0) n = 0;
+    for (int i = 0; i < n; i++) {
+        segs[i].idx    = reg[i].idx;
+        segs[i].format = reg[i].format;
+    }
+
+    /* 7. Fill the history request descriptor */
+    wf_hist_ctx_t c = { .req = req, .head_sent = false, .fail = false, .planned = want };
+    uint32_t ring_first = (s.ring_count <= s.total_rows) ? (s.total_rows - s.ring_count) : 0u;
+
+    wf_hist_req_t q = {0};
+    q.dir        = spectrogram_seg_dir();
+    q.channels   = WF_CHANNELS;
+    q.want       = want;
+    q.skip_ring  = (s.ring_count > 0);
+    q.cur_session = s.rec_session;
+    q.ring_first = ring_first;
+    q.buf      = buf;
+    q.pin      = hist_pin;
+    q.unpin    = hist_unpin;
+    q.emit     = hist_emit;
+    q.ctx      = &c;
+
+    /* 8. Set content type and send the 12-byte file header before any record */
+    httpd_resp_set_type(req, "application/octet-stream");
+
+    uint8_t hdr[12];
+    memcpy(&hdr[0], "ASWH", 4);
+    uint32_t ch = WF_CHANNELS;
+    uint32_t planned = want; /* upper bound; client counts records by body length */
+    memcpy(&hdr[4], &ch, 4);
+    memcpy(&hdr[8], &planned, 4);
+
+    if (httpd_resp_send_chunk(req, (const char *)hdr, sizeof(hdr)) != ESP_OK) {
+        heap_caps_free(reg);
+        heap_caps_free(segs);
+        heap_caps_free(buf);
+        http_io_gate_leave();
+        return ESP_FAIL;
+    }
+    c.head_sent = true;
+
+    /* 9. Stream records (skip entirely if nothing to read) */
+    if (want > 0) {
+        wf_hist_run(&q, segs, (uint32_t)n, NULL);
+    }
+
+    /* 10. Cleanup and terminate chunked response */
+    heap_caps_free(reg);
+    heap_caps_free(segs);
+    heap_caps_free(buf);
+    http_io_gate_leave();
+
+    if (!c.fail) {
+        httpd_resp_send_chunk(req, NULL, 0); /* zero-length chunk = end of body */
+    }
+
+    return c.fail ? ESP_FAIL : ESP_OK;
 }
 #define WF_N42_ACC 8192
 #define WF_N42_ROWBUF (WF_ROW_BYTES + 128)
@@ -1358,6 +1527,7 @@ esp_err_t web_async_run(httpd_req_t *req, esp_err_t (*h)(httpd_req_t *))
     return wf_dl_async(req, h, &s_dl_active, WF_DL_MAX);
 }
 static esp_err_t h_window_async(httpd_req_t *req)      { return wf_dl_async(req, h_window, &s_dl_active, WF_DL_MAX); }
+static esp_err_t h_history_async(httpd_req_t *req)     { return wf_dl_async(req, h_history, &s_dl_active, WF_DL_MAX); }
 static esp_err_t h_export_aswf_async(httpd_req_t *req) { return wf_dl_async(req, h_export_aswf, &s_dl_active, WF_DL_MAX); }
 static esp_err_t h_export_n42_async(httpd_req_t *req)  { return wf_dl_async(req, h_export_n42, &s_dl_active, WF_DL_MAX); }
 static esp_err_t h_segment_async(httpd_req_t *req)     { return wf_dl_async(req, h_segment, &s_dl_active, WF_DL_MAX); }
@@ -1390,6 +1560,7 @@ void web_waterfall_register(httpd_handle_t server)
     reg(server, "/api/waterfall/clear",  HTTP_POST, h_clear_async);
     reg(server, "/api/waterfall/config", HTTP_POST, h_config);
     reg(server, "/api/waterfall/window", HTTP_GET,  h_window_async);
+    reg(server, "/api/waterfall/history", HTTP_GET, h_history_async);   /* 1.2.44 */
     reg(server, "/api/waterfall/export.aswf", HTTP_GET, h_export_aswf_async);
     reg(server, "/api/waterfall/export.n42",  HTTP_GET, h_export_n42_async);
     // #REC-11-A1: листинг и отдача сегментов (СТРОГО read-only).
