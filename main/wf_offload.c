@@ -113,7 +113,7 @@ static void build_basic_auth(const char *user, const char *pass, char *hdr, size
 //    -16 short read (прочитано меньше size или ferror — тело короче Content-Length).
 // ----------------------------------------------------------------------------
 
-static int post_segment(const wf_offload_cfg_t *c, const char *name,
+static int post_segment(const wf_offload_cfg_t *c, uint32_t idx, const char *name,
                         const char *path, long size)
 {
     FILE *f = fopen(path, "rb");
@@ -148,7 +148,9 @@ static int post_segment(const wf_offload_cfg_t *c, const char *name,
         long sent = 0;                      // F-10: сверка с size после цикла
         bool ok = true;
         while ((rd = fread(buf, 1, 4096, f)) > 0) {
-            if (spectrogram_clear_is_pending()) { ok = false; result = -15; break; }
+            // F07: Clear ждёт выгрузку не дольше 5 с; если отправка в это время висела в сети,
+            // пин уже снят и файл удалён — дочитывать его нельзя, хотя pending давно сброшен.
+            if (spectrogram_clear_is_pending() || !spectrogram_offload_pin_held(idx)) { ok = false; result = -15; break; }
             int w = esp_http_client_write(cl, buf, rd);
             if (w < 0 || (size_t)w != rd) { ok = false; break; }
             sent += (long)rd;
@@ -198,7 +200,7 @@ static void offload_task(void *arg)
         }
 
         CFGLOCK(); s_stat.busy = true; CFGUNLOCK();
-        int rc = post_segment(&c, name, path, size);
+        int rc = post_segment(&c, idx, name, path, size);
         long now = (long)time(NULL);
 
         CFGLOCK();

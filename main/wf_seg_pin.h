@@ -37,6 +37,14 @@ static inline bool wf_pin_is_unlinking(const wf_pull_pin_t *p, uint32_t idx) {
     return false;
 }
 
+/* F07: идёт ли сейчас хоть одно удаление (его место и слот вот-вот освободятся). */
+static inline bool wf_pin_any_unlinking(const wf_pull_pin_t *p) {
+    for (uint32_t i = 0; i < WF_PIN_UNLINK_SLOTS; ++i) {
+        if (p->unlinking[i] != WF_PIN_NONE) return true;
+    }
+    return false;
+}
+
 static inline bool wf_pin_pull_held(const wf_pull_pin_t *p, uint32_t idx) {
     return idx != WF_PIN_NONE && p->pull == idx;
 }

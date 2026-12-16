@@ -26,9 +26,10 @@ int wf_v7_append_sync(aswf7_writer *w, const aswf7_row *row, uint8_t *work, size
     int rc = aswf7_append(w, row, work, cap);
     uint64_t t1 = WF_NOW();
     wf_v7_append_us = t1 - t0;
+    wf_v7_sync_us = 0;   /* F18: never report the sync time of the previous row */
     if (rc) return rc;
-    if (fflush(w->f) != 0) { w->broken = 1; return ASWF7_E_IO; }
-    if (w->sync(w->f, w->sync_context) != 0) { w->broken = 1; return ASWF7_E_SYNC; }
+    if (fflush(w->f) != 0) { w->broken = 1; rc = ASWF7_E_IO; }
+    else if (w->sync(w->f, w->sync_context) != 0) { w->broken = 1; rc = ASWF7_E_SYNC; }
     wf_v7_sync_us = WF_NOW() - t1;
-    return ASWF7_OK;
+    return rc;
 }
