@@ -557,7 +557,14 @@ static esp_err_t h_history(httpd_req_t *req) {
         if (!buf) buf = malloc(WF_ROW_BYTES);
     }
 
-    if (!reg || !segs || !buf) {
+    uint16_t *hw = NULL;   /* P2-5: wf_hist_run work arrays off the wf_dl stack */
+    if (buf) {
+        hw = heap_caps_malloc(WF_HIST_WORK_N * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+        if (!hw) hw = malloc(WF_HIST_WORK_N * sizeof(uint16_t));
+    }
+
+    if (!reg || !segs || !buf || !hw) {
+        if (hw)   heap_caps_free(hw);
         if (reg)  heap_caps_free(reg);
         if (segs) heap_caps_free(segs);
         if (buf)  heap_caps_free(buf);
@@ -586,6 +593,7 @@ static esp_err_t h_history(httpd_req_t *req) {
     q.cur_session = s.rec_session;
     q.ring_first = ring_first;
     q.buf      = buf;
+    q.work     = hw;
     q.pin      = hist_pin;
     q.unpin    = hist_unpin;
     q.emit     = hist_emit;
@@ -605,6 +613,7 @@ static esp_err_t h_history(httpd_req_t *req) {
         heap_caps_free(reg);
         heap_caps_free(segs);
         heap_caps_free(buf);
+        heap_caps_free(hw);
         http_io_gate_leave();
         return ESP_FAIL;
     }
@@ -619,6 +628,7 @@ static esp_err_t h_history(httpd_req_t *req) {
     heap_caps_free(reg);
     heap_caps_free(segs);
     heap_caps_free(buf);
+    heap_caps_free(hw);
     http_io_gate_leave();
 
     if (!c.fail) {

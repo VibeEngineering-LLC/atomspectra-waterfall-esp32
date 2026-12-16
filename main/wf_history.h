@@ -6,6 +6,7 @@
 #include "wf_v7_read.h"
 
 #define WF_HIST_MAX_FILES 256u
+#define WF_HIST_WORK_N    (3u * WF_HIST_MAX_FILES)   /* ord + take + skip */
 
 typedef struct {
     uint32_t idx;        /* segment index, file name seg_%05u.aswf */
@@ -20,6 +21,7 @@ typedef struct {
     uint32_t cur_session;
     uint32_t ring_first;
     uint16_t *buf;
+    uint16_t *work;      /* WF_HIST_WORK_N entries, caller-owned (heap/PSRAM); NULL -> wf_hist_run returns 0 */
     bool (*pin)(void *ctx, uint32_t idx);
     void (*unpin)(void *ctx, uint32_t idx);
     bool (*emit)(void *ctx, const wf_v7_record_t *rec, const uint16_t *row);
@@ -68,8 +70,11 @@ static inline uint32_t wf_hist_count(const wf_hist_req_t *q, uint32_t idx)
 static inline uint32_t wf_hist_run(const wf_hist_req_t *q, const wf_hist_seg_t *segs,
                                    uint32_t n, uint32_t *planned)
 {
+    /* P2-5: ord/take/skip (3 x 512 B) live in the caller's q->work, not on the wf_dl stack. */
+    if (q->work == NULL)
+        return 0;
+    uint16_t *ord = q->work, *take = ord + WF_HIST_MAX_FILES, *skip = take + WF_HIST_MAX_FILES;
     /* Step 1: build ord (indices into segs, format==7), insertion-sort by idx. */
-    uint16_t ord[WF_HIST_MAX_FILES];
     uint16_t ord_n = 0;
     for (uint32_t i = 0; i < n && ord_n < WF_HIST_MAX_FILES; i++) {
         if (segs[i].format == 7)
@@ -88,8 +93,6 @@ static inline uint32_t wf_hist_run(const wf_hist_req_t *q, const wf_hist_seg_t *
     }
 
     /* Step 2: decide take/skip per file, newest first. */
-    uint16_t take[WF_HIST_MAX_FILES];
-    uint16_t skip[WF_HIST_MAX_FILES];
     for (uint16_t k = 0; k < ord_n; k++) {
         take[k] = 0;
         skip[k] = 0;

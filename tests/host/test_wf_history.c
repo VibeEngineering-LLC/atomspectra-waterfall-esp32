@@ -48,6 +48,8 @@ static uint32_t run(const char *dir, wf_hist_seg_t *segs, uint32_t n,
     q.cur_session = sess;
     q.ring_first  = first;
     q.buf         = sbuf;
+    static uint16_t work[WF_HIST_WORK_N];
+    q.work        = work;
     q.pin         = NULL;
     q.unpin       = NULL;
     q.emit        = collect;
