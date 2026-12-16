@@ -2,7 +2,9 @@
 #include "spectrogram.h"
 #include "hist_drop_diag.h"
 #include "flash_quiet.h"
-#include "wf_seg_delete.h"      // #FW-65: collect-then-unlink (host-pure)
+#include "flash_quiet_slices_plan.h"  // 1.2.43: sliced write loop (host-pure, test_flash_quiet_slices.c)
+#include "wf_offload_claim_plan.h"    // 1.2.43 P2-1: empty oldest segment does not block push offload
+#include "wf_seg_delete.h"     // #FW-65: collect-then-unlink (host-pure)
 #include "wf_seg_pin.h"         // #REC-12 (sweep-A): пин чтения HTTP-слоем (host-pure)
 #include "wf_seg_seq.h"         // P-042 (sweep-A): seg_seq = max(NVS, шапки flash) (host-pure)
 #include "wf_seg_rebuild_range.h"  // М3: [g0,g1) для leftover после неудачной очистки (host-pure)
@@ -328,38 +330,15 @@ static void wait_flash_quiet(void)
 /** fwrite in quiet-budget slices; returns false on I/O error or hard stall.
  *  Steady-state respects can_start_slice; after 4 idle rounds forces one slice
  *  (same as seg_open_new baseline) so USB-offline / silent-commit cannot hang. */
+static void   fqs_wait(void *c)      { (void)c; wait_flash_quiet(); }
+static bool   fqs_lock(void *c)      { (void)c; return flash_quiet_writer_lock(flash_quiet_writer_lock_ticks()); }
+static void   fqs_unlock(void *c)    { (void)c; flash_quiet_writer_unlock(); }
+static bool   fqs_can_start(void *c) { (void)c; return flash_quiet_can_start_slice(); }
+static size_t fqs_write(void *c, const uint8_t *s, size_t n) { return fwrite(s, 1, n, (FILE *)c); }
 static bool fwrite_quiet_slices(FILE *f, const uint8_t *src, size_t len)
 {
-    size_t off = 0;
-    int idle_rounds = 0;
-    size_t max_rounds = (len / FLASH_QUIET_SLICE_BYTES) + 8;
-    size_t rounds = 0;
-    while (off < len) {
-        if (++rounds > max_rounds) return false;
-        wait_flash_quiet();
-        if (!flash_quiet_writer_lock(flash_quiet_writer_lock_ticks())) return false;
-        size_t before = off;
-        bool force = (idle_rounds >= 4);
-        /* Multiple slices in one quiet window while guard remains (or one forced). */
-        while (off < len && (force || flash_quiet_can_start_slice())) {
-            size_t n = len - off;
-            if (n > FLASH_QUIET_SLICE_BYTES) n = FLASH_QUIET_SLICE_BYTES;
-            size_t wr = fwrite(src + off, 1, n, f);
-            if (wr != n) {
-                flash_quiet_writer_unlock();
-                return false;
-            }
-            off += wr;
-            force = false; /* at most one forced slice per outer round */
-            if (!flash_quiet_can_start_slice()) break;
-        }
-        flash_quiet_writer_unlock();
-        if (off == before)
-            idle_rounds++;
-        else
-            idle_rounds = 0;
-    }
-    return true;
+    static const flash_quiet_slices_ops_t ops = { fqs_wait, fqs_lock, fqs_unlock, fqs_can_start, fqs_write };
+    return flash_quiet_slices_write(&ops, f, src, len, FLASH_QUIET_SLICE_BYTES);
 }
 
 /** After closing a ~1 MiB segment, wait out 2 quiet windows before fopen. */
@@ -2199,8 +2178,43 @@ const char *spectrogram_seg_dir(void)
 //  done  → удалить с Flash после подтверждённого 2xx; release → снять пин (retry).
 // ----------------------------------------------------------------------------
 
-bool spectrogram_offload_claim(uint32_t *idx_out, char *name_out, size_t name_cap,
-                               char *path_out, size_t path_cap, long *size_out)
+// P2-1 (release-gate 1.2.42): an empty (0 B) oldest segment no longer stops push offload -- it is deleted.
+
+static uint32_t claim_oldest(void *c) { (void)c; return seg_oldest_completed(true); /* skip zombie -- no re-upload */ }
+
+static bool claim_size(void *c, uint32_t idx, long *size)
+{
+    (void)c;
+    char p[80];
+    seg_path(p, sizeof(p), idx);
+    struct stat sb;
+    if (stat(p, &sb) != 0) return false;
+    *size = (long)sb.st_size;
+    return true;
+}
+
+static bool claim_drop_empty(void *c, uint32_t idx)
+{
+    (void)c;
+    if (!pin_unlink_begin(idx)) return false;   /* HTTP layer reads it */
+    char p[80];
+    seg_path(p, sizeof(p), idx);
+    FSUNLOCK();                                 /* quiet wait + unlink can take seconds */
+    bool removed = quiet_unlink_path(p);
+    FSLOCK();
+    pin_unlink_end(idx);
+    if (!removed) return false;
+    LOCK();
+    if (s_status.seg_count) s_status.seg_count--;
+    s_status.flash_full = false;
+    reg_remove(idx);
+    UNLOCK();
+    if (s_seg_zombie == idx) s_seg_zombie = 0xFFFFFFFFu;
+    ESP_LOGW(TAG, "offload_claim: empty seg_%05" PRIu32 " deleted", idx);
+    return true;
+}
+
+bool spectrogram_offload_claim(uint32_t *idx_out, char *name_out, size_t name_cap, char *path_out, size_t path_cap, long *size_out)
 {
     bool got = false;
     FSLOCK();
@@ -2225,26 +2239,24 @@ bool spectrogram_offload_claim(uint32_t *idx_out, char *name_out, size_t name_ca
         }
     }
     if (s_seg_pinned == 0xFFFFFFFFu) {                 // не заняты другой выгрузкой
-        uint32_t oldest = seg_oldest_completed(true);  /* skip zombie — no re-upload */
-        if (oldest != 0xFFFFFFFFu) {
+        static const wf_claim_ops_t ops = { claim_oldest, claim_size, claim_drop_empty };
+        long sz = 0;
+        /* ASWF 7 rows are compressed: a valid segment may be shorter than the v6 header. */
+        uint32_t oldest = wf_offload_claim_pick(&ops, NULL, &sz);
+        if (oldest != WF_CLAIM_NONE) {
             char p[80];
             seg_path(p, sizeof(p), oldest);
-            struct stat sb;
-            /* ASWF 7 rows are compressed: a valid segment may be shorter than the v6 header. */
-            if (stat(p, &sb) == 0 && sb.st_size > 0) {
-                s_seg_pinned = oldest;
-                if (idx_out)  *idx_out  = oldest;
-                if (name_out) snprintf(name_out, name_cap, "seg_%05" PRIu32 ".aswf", oldest);
-                if (path_out) snprintf(path_out, path_cap, "%s", p);
-                if (size_out) *size_out = (long)sb.st_size;
-                got = true;
-            }
+            s_seg_pinned = oldest;
+            if (idx_out)  *idx_out  = oldest;
+            if (name_out) snprintf(name_out, name_cap, "seg_%05" PRIu32 ".aswf", oldest);
+            if (path_out) snprintf(path_out, path_cap, "%s", p);
+            if (size_out) *size_out = sz;
+            got = true;
         }
     }
     FSUNLOCK();
     return got;
 }
-
 void spectrogram_offload_done(uint32_t idx)
 {
     FSLOCK();

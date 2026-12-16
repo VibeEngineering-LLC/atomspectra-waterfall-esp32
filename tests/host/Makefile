@@ -71,11 +71,20 @@ SRCS = test_shproto.c test_roundtrip.c ../../components/shproto/shproto.c \
 test_wf_write_plan: test_wf_write_plan.c ../../main/wf_write_plan.h
 	$(CC) $(CFLAGS) -o test_wf_write_plan test_wf_write_plan.c
 
+# 1.2.43: write loop without a quiet window (USB on, no commits) and empty oldest segment in push offload
+test_flash_quiet_slices: test_flash_quiet_slices.c ../../main/flash_quiet_slices_plan.h ../../main/flash_quiet_math.h
+	$(CC) $(CFLAGS) -o test_flash_quiet_slices test_flash_quiet_slices.c
+
+test_wf_offload_claim: test_wf_offload_claim.c ../../main/wf_offload_claim_plan.h
+	$(CC) $(CFLAGS) -o test_wf_offload_claim test_wf_offload_claim.c
+
 test_aswf_v6: test_aswf_v6.c ../../main/aswf_v6.h ../../main/aswf_v6_hdr.h ../../main/wf_v6_plan.h
 	$(CC) $(CFLAGS) -o test_aswf_v6 test_aswf_v6.c
 
-test: $(SRCS) test_util.h socket_budget_check.sh ../../main/socket_budget.h test_import_body_plan test_import_tmp_plan test_n42_time_plan test_spectrum_gz_plan test_glue_cache test_glue_monitor test_glue_cache_oom test_glue_meta_w test_glue_fold test_epoch_atomic test_glue_epoch test_spectrum_gz_async_plan test_spectrum_gz_job test_glue_gz_async test_mdns_txt_plan test_tcp_reset test_cmdlog test_wf_write_plan test_aswf_v6 test_glue_v6fw
+test: $(SRCS) test_util.h socket_budget_check.sh ../../main/socket_budget.h test_import_body_plan test_import_tmp_plan test_n42_time_plan test_spectrum_gz_plan test_glue_cache test_glue_monitor test_glue_cache_oom test_glue_meta_w test_glue_fold test_epoch_atomic test_glue_epoch test_spectrum_gz_async_plan test_spectrum_gz_job test_glue_gz_async test_mdns_txt_plan test_tcp_reset test_cmdlog test_wf_write_plan test_aswf_v6 test_glue_v6fw test_flash_quiet_slices test_wf_offload_claim
 	$(CC) $(CFLAGS) -o test_runner $(SRCS) -lm
+	./test_flash_quiet_slices
+	./test_wf_offload_claim
 	./test_runner
 	bash ./socket_budget_check.sh
 	bash ./ota_install_task_check.sh
@@ -204,7 +213,7 @@ tsan: test_seq_stress.c ../../main/seq_copy.h
 	TSAN_OPTIONS="halt_on_error=0 exitcode=0" ./test_seq_stress_tsan
 
 clean:
-	rm -f test_runner test_runner_asan bench_json_fmt test_import_body_plan test_import_tmp_plan test_n42_time_plan test_spectrum_gz_plan test_seq_stress test_seq_stress_tsan test_glue_cache test_glue_monitor test_glue_cache_oom test_glue_meta_w test_glue_fold test_epoch_atomic test_glue_epoch test_spectrum_gz_async_plan test_spectrum_gz_job test_glue_gz_async test_mdns_txt_plan test_tcp_reset test_cmdlog test_wf_write_plan test_aswf_v6 test_glue_v6fw
+	rm -f test_runner test_runner_asan bench_json_fmt test_import_body_plan test_import_tmp_plan test_n42_time_plan test_spectrum_gz_plan test_seq_stress test_seq_stress_tsan test_glue_cache test_glue_monitor test_glue_cache_oom test_glue_meta_w test_glue_fold test_epoch_atomic test_glue_epoch test_spectrum_gz_async_plan test_spectrum_gz_job test_glue_gz_async test_mdns_txt_plan test_tcp_reset test_cmdlog test_wf_write_plan test_aswf_v6 test_glue_v6fw test_flash_quiet_slices test_wf_offload_claim
 
 # UI-P1: замер до/после старого(vsnprintf-loop)/нового(json_append_uint32_csv)
 # форматтера бинов — числа для отчёта, не гейт ALL PASSED.

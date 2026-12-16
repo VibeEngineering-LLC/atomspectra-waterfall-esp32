@@ -1,5 +1,7 @@
 test_runner
 test_runner_asan
+test_flash_quiet_slices
+test_wf_offload_claim
 test_import_body_plan
 test_import_tmp_plan
 test_n42_time_plan
