@@ -4,7 +4,7 @@
 #include <string.h>
 
 #define MDNS_TXT_PROTO "1"
-#define MDNS_TXT_MAX   4
+#define MDNS_TXT_MAX   5
 #define MDNS_TXT_VLEN  72
 
 typedef struct { const char *key; char val[MDNS_TXT_VLEN]; } mdns_txt_kv_t;
