@@ -596,7 +596,7 @@ static int n42_stream_segment(n42_exp_t *x, uint32_t idx)
         size_t rd = fread(x->rowbuf, 1, info.stride, f);
         http_io_gate_leave();
 
-        if (rd != info.stride) break;
+        if (rd != info.stride) { x->skipped++; break; }
 
         uint32_t dur = wf_exp_eff_dur(wf_row_dur(x->rowbuf, info.stride), iv);
         int64_t start = wf_exp_row_start(wf_row_ts(x->rowbuf, info.version, info.stride), info.started_at, cum);
@@ -772,13 +772,19 @@ static esp_err_t h_export_n42(httpd_req_t *req)
     uint64_t rcum = 0;
 
     for (int i = 0; i < nsteps; i++) {
+        uint32_t skipped_before = x.skipped;
         if (plan[i].kind == WF_EXP_STEP_SEG) {
             if (n42_stream_segment(&x, plan[i].a) == 0) goto cleanup;
         } else if (plan[i].kind == WF_EXP_STEP_RING) {
             if (!n42_stream_ring(&x, plan[i].a, plan[i].b, r0, base, durs, ndurs, epoch, &rg, &rcum)) goto cleanup;
         }
+        if (x.skipped == skipped_before) continue;
+        // F11: пропуск виден в самом файле; XML-комментарий читатели N42 игнорируют.
+        n = snprintf(acc, WF_N42_ACC,
+                     "  <!-- AtomSpectra: data skipped: %s %" PRIu32 " (deleted or unreadable) -->\n",
+                     plan[i].kind == WF_EXP_STEP_SEG ? "segment" : "rows from", plan[i].a);
+        if (httpd_resp_send_chunk(req, acc, n) != ESP_OK) goto cleanup;
     }
-
     n = snprintf(acc, WF_N42_ACC, "</RadInstrumentData>\n");
     if (httpd_resp_send_chunk(req, acc, n) != ESP_OK) goto cleanup;
     if (httpd_resp_send_chunk(req, NULL, 0) != ESP_OK) goto cleanup;
@@ -976,22 +982,23 @@ static esp_err_t h_segment(httpd_req_t *req)
     httpd_resp_set_type(req, "application/octet-stream");
     httpd_resp_set_hdr(req, "Content-Disposition", disp);
 
-    size_t rd;
-    while ((rd = fread(bufp, 1, 4096, f)) > 0) {
-        if (httpd_resp_send_chunk(req, bufp, rd) != ESP_OK) {
-            free(bufp);
-            fclose(f);
-            spectrogram_seg_unpin_read(idx);   // обрыв клиента
-            http_io_gate_leave();
-            return ESP_FAIL;
-        }
+    // F11: длина на момент открытия; меньше или ошибка чтения — ответ обрывается без завершающего
+    // чанка (сокет закрывает вызывающий), и клиент видит сбой, а не «готовый» короткий файл.
+    struct stat sb;
+    size_t rd, sent = 0, want = fstat(fileno(f), &sb) == 0 ? (size_t)sb.st_size : SIZE_MAX;
+    bool net_ok = true;
+    while (net_ok && (rd = fread(bufp, 1, 4096, f)) > 0) {
+        net_ok = httpd_resp_send_chunk(req, bufp, rd) == ESP_OK;   // false — обрыв клиента
+        sent += rd;
     }
+    bool whole = net_ok && !ferror(f) && sent >= want;
+    if (net_ok && !whole) ESP_LOGE(TAG, "%s: read %zu of %zu B, response aborted", name, sent, want);
     free(bufp);
     fclose(f);
     spectrogram_seg_unpin_read(idx);
-    httpd_resp_send_chunk(req, NULL, 0);
+    if (whole) httpd_resp_send_chunk(req, NULL, 0);
     http_io_gate_leave();
-    return ESP_OK;
+    return whole ? ESP_OK : ESP_FAIL;
 }
 
 /* #REC-11 pull: POST /api/waterfall/segment/delete?name=seg_NNNNN.aswf
