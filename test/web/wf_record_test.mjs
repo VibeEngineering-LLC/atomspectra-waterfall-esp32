@@ -1,0 +1,108 @@
+// 1.2.45 «Одна запись»: группировка записей, сетка времени, имп/с, разрыв, растяжение 3 строк, >256 строк порциями.
+// Блоки WFH-MATH и WFR-MATH из web/waterfall.html; данные — test/web/fixtures/wf1245_records.json (wf_seg_dump по 13 файлам платы).
+// Usage: node test/web/wf_record_test.mjs [путь к странице]
+import { readFileSync } from "node:fs";
+const page = readFileSync(process.argv[2] || "web/waterfall.html", "utf8");
+const fx = JSON.parse(readFileSync(new URL("./fixtures/wf1245_records.json", import.meta.url), "utf8"));
+let failed = 0;
+function ok(name, cond) { if (cond) console.log("ok   " + name); else { console.log("FAIL " + name); failed++; } }
+const h = page.match(/\/\*WFH-MATH-BEGIN[\s\S]*?WFH-MATH-END\*\//), r = page.match(/\/\*WFR-MATH-BEGIN[\s\S]*?WFR-MATH-END\*\//);
+ok("блоки WFH-MATH и WFR-MATH найдены", !!(h && r));
+if (!h || !r) { console.log("FAILED: " + failed); process.exit(1); }
+const M = new Function(h[0] + "\n" + r[0] + "; return {wfrGroup,wfrStart,wfrGridNew,wfrSlot,wfrAdd,wfrView,wfrTicks,wfrRange,wfrLoadSeg,wfrRowAt,wfBright,wfBrightInv};")();
+const segs = fx.segments, rowsOf = (idx) => fx.rows[idx] || [];
+function grid(rec) { const G = M.wfrGridNew(rec); for (const e of rec.segs) for (const x of rowsOf(e.idx)) M.wfrAdd(G, x[0], x[1], new Float64Array([x[4]])); return G; }
+
+// 1. Записи по реальному списку сегментов
+const recs = M.wfrGroup(segs), ids = recs.map(x => x.segs.map(e => e.idx).join(","));
+ok(`записей 3 (получено ${recs.length}: ${ids.join(" | ")})`, recs.length === 3);
+ok("запись 1: seg 3305, шаг 600 с, 11 строк", ids[0] === "3305" && recs[0].step === 600 && recs[0].rows === 11);
+ok("запись 2: seg 3306…3314 (две сессии, разрыв 912 с <= 2*600+120), 59 строк", ids[1] === "3306,3307,3308,3309,3310,3311,3312,3313,3314" && recs[1].rows === 59 && recs[1].sessions === 2);
+ok("запись 3: seg 3315, 3316, шаг 5 с, 1078 строк", ids[2] === "3315,3316" && recs[2].step === 5 && recs[2].rows === 1078);
+ok("ни одна запись не смешивает шаги", recs.every(x => x.segs.every(e => e.step === x.step)));
+ok("пустой сегмент 3304 не входит ни в одну запись", recs.every(x => x.segs.every(e => e.rows > 0)));
+ok("разрыв 1375 с (> 2*600+120) между 3305 и 3306 — новая запись", recs[0].t_last === 1797456993 && recs[1].t_first === 1797458368);
+const syn = M.wfrGroup([{idx:1,rows:3,step:5,session:7,t_first:105,t_last:115,finalized:true},{idx:2,rows:2,step:10,session:7,t_first:125,t_last:135,finalized:true},{idx:3,rows:2,step:10,session:7,t_first:5000,t_last:5010,finalized:true},{idx:4,rows:0,step:0,session:0,t_first:0,t_last:0,finalized:false}]);
+ok("смена шага в той же сессии — новая запись; та же сессия — та же запись при любом разрыве", syn.length === 2 && syn[0].step === 5 && syn[1].segs.length === 2);
+ok("пустой открытый сегмент — текущая запись «идёт»", syn[1].running === true && syn[0].running === false);
+
+// 2. Время и имп/с: запись 5 с (все 1078 строк), подробный вид (m = 1)
+const R3 = recs[2], G3 = grid(R3), V3 = M.wfrView(G3, 1e9, false), all3 = R3.segs.flatMap(e => rowsOf(e.idx));
+const n3 = G3.cnt.reduce((a, b) => a + b, 0);
+ok(`5 с: все 1078 строк в сетке (сумма ${n3})`, n3 === 1078 && all3.length === 1078);
+let tBad = 0, cBad = 0;
+for (const x of all3) {
+  const s = M.wfrSlot(G3, x[0]), te = V3.ts[s], mid = x[0] - x[1] / 2;
+  if (!(mid > te - G3.span && mid <= te)) tBad++;
+  if (G3.cnt[s] === 1) { const cps = V3.rows[s][0] / G3.step, ref = x[4] / x[1]; if (Math.abs(cps - ref) > 1e-3 * ref) cBad++; }
+}
+ok(`5 с: середина каждой строки внутри своей строки экрана (ошибок ${tBad})`, tBad === 0);
+ok(`5 с: имп/с строки = отсчёты / длительность из файла (ошибок ${cBad})`, cBad === 0);
+const mean = (V, G) => { const a = V.rows.filter(Boolean).map(x => x[0] / G.step); return a.reduce((p, q) => p + q, 0) / a.length; };
+const mean3 = mean(V3, G3), G1 = grid(recs[0]), V1 = M.wfrView(G1, 1e9, false), mean1 = mean(V1, G1);
+ok(`600 с и 5 с дают одну скорость: ${mean1.toFixed(1)} и ${mean3.toFixed(1)} имп/с (разница < 5 %)`, Math.abs(mean1 - mean3) < 0.05 * mean3 && mean3 > 150 && mean3 < 180);
+ok("начало записи 1 = конец первой строки − 600 с, строка экрана 0 кончается концом первой строки", M.wfrStart(recs[0]) === 1797450393 && V1.ts[0] === 1797450993);
+const Gc = M.wfrGridNew({t_first: 100, t_last: 200, step: 5});
+M.wfrAdd(Gc, 100, 78, [780]);
+ok("строка-перенос 78 с после перезагрузки: 780 отсчётов -> 10 имп/с", Math.abs(M.wfrView(Gc, 1e9, false).rows[0][0] / 5 - 10) < 1e-6);
+const Ga = M.wfrGridNew({t_first: 10, t_last: 40, step: 10});
+M.wfrAdd(Ga, 10, 10, [100]); M.wfrAdd(Ga, 40, 10, [300]);
+const Va = M.wfrView(Ga, 2, true);
+ok("усреднение по строкам, а не по ячейкам: [100, пусто] -> 100, [пусто, 300] -> 300", Va.m === 2 && Va.rows[0][0] === 100 && Va.rows[1][0] === 300);
+
+// 3. Разрыв виден: запись 2
+const G2 = grid(recs[1]), V2 = M.wfrView(G2, 520, true), nulls2 = V2.rows.map((a, i) => a ? -1 : i).filter(i => i >= 0), gi = nulls2[0];
+ok(`запись 2: разрыв — пустая строка экрана (пустых ${nulls2.length}, m=${V2.m})`, V2.m === 1 && nulls2.length >= 1);
+ok("разрыв стоит между 3307 (конец 1797463768) и 3308 (конец 1797464680)", gi > 0 && V2.ts[gi - 1] >= 1797463768 && V2.ts[gi] < 1797464680 && V2.ts[gi + 1] >= 1797464680);
+
+// 4. Мало строк: текущая запись из 3 строк растянута на всё окно
+const R7 = M.wfrGroup(segs.filter(e => e.idx === 3307).map(e => Object.assign({}, e, {finalized: false})))[0], G7 = grid(R7), V7 = M.wfrView(G7, 520, true);
+ok(`3 строки: 3 строки экрана без разрывов, запись идёт (${V7.rows.length})`, V7.rows.length === 3 && V7.rows.every(Boolean) && R7.running);
+const band = [0, 0, 0]; let dark = 0;
+for (let y = 0; y < 520; y++) { const li = M.wfrRowAt(y, 2, 0, 3, 520); if (li >= 0 && li < 3) band[li]++; else dark++; }
+ok(`3 строки растянуты на 520 px: полосы ${band.join("/")}, тёмных ${dark}`, dark === 0 && band.every(b => b >= 173 && b <= 174));
+ok("новейшая строка вверху (y=0 -> строка 2, y=519 -> строка 0)", M.wfrRowAt(0, 2, 0, 3, 520) === 2 && M.wfrRowAt(519, 2, 0, 3, 520) === 0);
+ok("много строк (600 > 520): 1 строка = 1 px, как раньше", M.wfrRowAt(100, 599, 40, 600, 520) === 599 - 100 - 40);
+const rg = M.wfrRange(V7.ts, G7.span, 2, 0, 3, 520), tk = M.wfrTicks(rg.tTop, rg.tBot, 520, 28);
+ok("видимый интервал 3 строк = вся запись (начало первой … конец последней)", rg.tBot === M.wfrStart(R7) && rg.tTop === R7.t_last);
+ok(`шкала времени: шаг ${tk[0] && tk[0].st} с, тики кратны шагу и лежат в окне`, tk.length >= 3 && tk.every(k => k.t % k.st === 0 && k.y >= 0 && k.y <= 520) && tk[0].st * 520 / (rg.tTop - rg.tBot) >= 28);
+
+// 5. Больше 256 строк: усреднение имп/с без пропуска строк и чтение порциями
+const VF = M.wfrView(G3, 520, true);
+ok(`1078 строк, окно 520: m=${VF.m}, строк экрана ${VF.rows.length}`, VF.m === Math.ceil(G3.sum.length / 520) && VF.m >= 2 && VF.rows.length <= 520);
+let aBad = 0, used = 0;
+for (let j = 0; j < VF.rows.length; j++) {
+  const mem = all3.filter(x => Math.floor(M.wfrSlot(G3, x[0]) / VF.m) === j); used += mem.length;
+  if (!mem.length) { if (VF.rows[j]) aBad++; continue; }
+  const ref = mem.reduce((a, x) => a + x[4] * G3.step / x[1], 0) / mem.length;
+  if (!VF.rows[j] || Math.abs(VF.rows[j][0] - ref) > 1e-3 * ref) aBad++;
+}
+ok(`усреднение: строка экрана = среднее её строк (ошибок ${aBad}), учтены все ${used} строк`, aBad === 0 && used === 1078);
+function aswh(a) {
+  const rs = 18, b = new ArrayBuffer(12 + a.length * rs), dv = new DataView(b);
+  [65, 83, 87, 72].forEach((c, i) => dv.setUint8(i, c)); dv.setUint32(4, 1, true); dv.setUint32(8, 256, true);
+  a.forEach((x, i) => { const o = 12 + i * rs; dv.setUint32(o, x[0], true); dv.setUint32(o + 4, x[1], true); dv.setUint32(o + 8, x[2], true); dv.setUint32(o + 12, x[3], true); dv.setUint16(o + 16, Math.min(65535, x[4]), true); });
+  return b;
+}
+const urls = []; let got = [];
+const fetchAb = async (u) => { urls.push(u); const q = new URL(u, "http://x"), idx = +q.searchParams.get("seg"), skip = +q.searchParams.get("skip"), n = +q.searchParams.get("rows"); return aswh(rowsOf(idx).slice(skip, skip + n)); };
+const n15 = await M.wfrLoadSeg(fetchAb, 3315, 0, (a) => { got = got.concat(a); });
+ok(`seg 3315 (721 строка) порциями: ${urls.length} запроса, прочитано ${n15}`, n15 === 721 && urls.length === 3 && /skip=0&rows=256$/.test(urls[0]) && /skip=256&/.test(urls[1]) && /skip=512&/.test(urls[2]));
+ok("порции: время, длительность и seq строк совпадают с файлом", got.length === 721 && got.every((x, i) => x.end === rowsOf(3315)[i][0] && x.seq === rowsOf(3315)[i][3] && x.dur === 5));
+urls.length = 0; got = [];
+const tail = await M.wfrLoadSeg(fetchAb, 3316, 300, (a) => { got = got.concat(a); });
+ok(`дочитывание новых строк (skip=300): ${tail} = 357 − 300, один запрос`, tail === 57 && urls.length === 1 && got[0].seq === rowsOf(3316)[300][3]);
+
+// 6. Цветовая шкала: подписи обратны яркости
+let inv = 0;
+for (const mode of ["log", "lin"]) for (const t of [0, 0.25, 0.5, 0.75, 1]) { const v = M.wfBrightInv(t, 1.3, 7.5, mode); if (Math.abs(M.wfBright(v, 1.3, 7.5, mode) - t) > 1e-9) inv++; }
+ok(`цветовая шкала: число у доли t даёт ту же яркость (ошибок ${inv})`, inv === 0);
+ok("цветовая шкала: верх = норма (lin, контраст 1)", Math.abs(M.wfBrightInv(1, 1, 42, "lin") - 42) < 1e-12);
+
+// 7. Страница использует эти функции
+ok("страница: список записей — wfrGroup, строки записи — порциями wfrLoadSeg", /recList=wfrGroup\(a\);/.test(page) && /wfrLoadSeg\(recFetchAb,e\.idx,0,recAddRows\)/.test(page));
+ok("страница: в режиме записи WS-строки не дописываются в экран", /if\(!recView\)pushRow\(u16\);/.test(page));
+ok("страница: дочитывается только открытая текущая запись (прошлая не прыгает)", /if\(recBusy\|\|!recOpen\|\|recKey\(r\)!==recKey\(recOpen\)\)return;/.test(page));
+ok("страница: paintHeat, drawCursor, mousemove и оверлей — одна формула wfrRowAt", (page.match(/wfrRowAt\(/g) || []).length >= 6);
+if (failed) { console.log("FAILED: " + failed); process.exit(1); }
+console.log("ALL PASSED");

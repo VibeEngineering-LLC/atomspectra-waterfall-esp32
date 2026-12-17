@@ -14,7 +14,7 @@ function run(mode, calibOn, w = 900) {   // -> массив подписей fil
   const out = [], ctx = { textAlign: "center", clearRect() {}, fillRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, measureText: (s) => ({ width: String(s).length * 5.5 }),
     fillText(s, x) { s = String(s); const wd = s.length * 5.5; out.push(s); boxes.push({ s, l: this.textAlign === "right" ? x - wd : x - wd / 2, r: this.textAlign === "right" ? x : x + wd / 2 }); } };
   boxes.length = 0;
-  new Function("curx", "WFW", "WFHd", "chLo", "chHi", "axisMode", "calib", "ch2kev", "wfAxisNum", "wfAxisOverlap", "t", "w", da[0] + "; drawAxis(curx,w,520);")(ctx, w, 520, 0, 8192, mode, calibOn, (c) => c * 4778 / 8192, num, ovl, (k) => ({ "ax.kev": "кэВ" })[k] || k, w);
+  new Function("curx", "WFW", "WFHd", "chLo", "chHi", "axisMode", "calib", "ch2kev", "wfAxisNum", "wfAxisOverlap", "t", "recView", "w", da[0] + "; drawAxis(curx,w,520);")(ctx, w, 520, 0, 8192, mode, calibOn, (c) => c * 4778 / 8192, num, ovl, (k) => ({ "ax.kev": "кэВ" })[k] || k, false, w);
   return out;
 }
 for (const w of [313, 367, 530, 752, 900, 1078]) { run("kev", true, w); const b = boxes.slice().sort((p, q) => p.l - q.l); let gap = 1e9; for (let i = 1; i < b.length; i++) gap = Math.min(gap, b[i].l - b[i - 1].r);

@@ -13,7 +13,7 @@ if (!mMatch) {
   process.exit(1);
 }
 try {
-  M = new Function(mMatch[0] + "; return {wfRowSec,wfBright,wfNormFmt,WF_LOGK,WF_NORM_MIN};")();
+  M = new Function(mMatch[0] + "; return {wfRowSec,wfBright,wfNormFmt,WF_LOGK,WF_NORM_MIN,wfrRowAt};")();
 } catch (e) {
   console.log("FAIL WFH-MATH block evaluation: " + e.message);
   process.exit(1);
@@ -42,7 +42,7 @@ function makeEnv(rows, rowDur, rowIv, intervalSec, scaleMode, normMax) {
     rows, rowDur, rowIv, intervalSec, scaleMode,
     baseIndex: 0, chLo: 0, chHi: CH,
     gain: 40, normMax,
-    wfRowSec: M.wfRowSec, wfBright: M.wfBright,
+    wfRowSec: M.wfRowSec, wfBright: M.wfBright, wfrRowAt: M.wfrRowAt,
     Math,
     cmap: (t) => [0, Math.round(t * 1e6), 0]   // paintHeat writes col[i]|0: t kept to 1e-6
   };
