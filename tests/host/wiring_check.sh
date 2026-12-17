@@ -73,18 +73,20 @@ need spectrogram.c 1 'memcpy(s_prev, wf_ref_first_prev(s_ref_choice, s_ref_bins,
 need spectrogram.c 1 's_row[i]  = wf_row_delta_sat(s_wf_snap->bins[i], s_prev[i], reset, &sat_ch, &sat_lost);'
 # ASWF v6 этап 1: прошивка обязана звать функции-планы wf_write_plan.h, а не только тестировать их
 need spectrogram.c 1 'if (wf_row_skip_zero(s_wf_snap->valid, s_row, WF_CHANNELS)) {'
-need spectrogram.c 1 'if (s_seg_fp && (wf6_must_close(&s_v6, s_seg_rows, g) || s_seg_rec_session != s_v6.rec_session)) {'
-need spectrogram.c 3 'if (!seg_finalize()) { FSUNLOCK(); return false; }'
-need spectrogram.c 1 'v6_seg_opened(seq);'
+# ASWF 7 (1.2.42, 0b511a3): the writer rotates on gap/session/age/size, a failed closure drops the file (row goes to a new one)
+need spectrogram.c 1 'bool rotate = s_seg_fp && (wf6_must_close(&s_v6, s_seg_rows, g) ||'
+need spectrogram.c 1 's_seg_rec_session != s_v6.rec_session ||'
+need spectrogram.c 1 '(void)seg_finalize(); /* Failed closure is preserved; next row uses a new file. */'
+need spectrogram.c 1 'if (opened) { v6_seg_reset(); s_seg_opened_us = esp_timer_get_time(); }'
 need spectrogram.c 1 'v6_new_session(true);'
 need spectrogram.c 1 'v6_end_session(unwritten, true);'
 need spectrogram.c 1 'return wf6_parse_stride(hdr, WF_ROW_BYTES);'
 need web_waterfall.c 1 'if (!wf6_export_step(&ex, copied, &flags)) continue;'
-need spectrogram.c 1 'if (!wf_seg_open_run(&ops, &c, &s_seg_seq)) {'
-need spectrogram.c 1 'if (wf_fsync_due(now_fs, s_seg_last_fsync_us)) {'
-need spectrogram.c 1 'uint32_t err = wf_fin_err_bits(s_seg_row_err, rc_flush, rc_sync, rc_close,'
+need spectrogram.c 1 'fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);'   # v7: never reuses an existing segment name
+need spectrogram.c 1 'int rc = wf_v7_append_sync(&s_v7, &r, s_row_pack, WF_V7_WORK_BYTES);'   # v7: durable sync per row
+need spectrogram.c 1 'if (rc != ASWF7_OK || !s_v7.closed_size || bytes != s_v7.closed_size)'
 need spectrogram.c 1 'if (!s_seg_fp && wf_open_may_try(&s_open_backoff, esp_timer_get_time())) {'
-need spectrogram.c 1 'if (wf_seg_params_changed(s_seg_interval, iv, s_seg_has_cal, s_seg_cal,'
+need spectrogram.c 1 'rotate = wf_seg_params_changed(s_seg_interval, iv, s_seg_has_cal, s_seg_cal,'
 need web_waterfall.c 1 'char buf[WF_STATUS_BUF];'
 need spectrogram.c 3 'unlink(WF_REF_FILE);'   # wf_ref_save (перед rename), restore, start
 # #RB-STK-1: перезагрузка из esp_timer/sys_evt — в своей задаче
