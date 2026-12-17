@@ -918,6 +918,15 @@ static bool evict_oldest(void)
 // Неизвестное свободное место (ошибка замера) — не «места нет»: ничего не удаляется.
 static void make_room(uint32_t need)
 {
+    /* audit F3: no registry (its allocation failed at init) means nothing is known about the files:
+     * a full registry would be counted forever and every completed segment deleted. Delete nothing;
+     * the writer cannot open a segment either (seg_open_new counts write_errors). */
+    static bool s_noreg_logged;
+    if (!s_seg_reg) {
+        if (!s_noreg_logged) ESP_LOGE(TAG, "segment registry missing: recording off, nothing is evicted");
+        s_noreg_logged = true;
+        return;
+    }
     static bool s_unknown_logged;
     for (;;) {
         uint32_t before = 0, after = 0;
@@ -1230,8 +1239,8 @@ void spectrogram_init(void)
     // 1.2.45: реестр сегментов — в PSRAM (освобождает ~10 КБ внутренней памяти), запасной путь — куча
     if (!s_seg_reg) s_seg_reg = heap_caps_calloc(WF_REG_CAP, sizeof(wf_seg_reg_t), MALLOC_CAP_SPIRAM);
     if (!s_seg_reg) s_seg_reg = calloc(WF_REG_CAP, sizeof(wf_seg_reg_t));
-    if (!s_seg_reg) ESP_LOGE(TAG, "seg registry alloc failed");
-
+    if (!s_seg_reg)   /* audit F3: loud refusal - no recording, no eviction (make_room), no rebuild */
+        ESP_LOGE(TAG, "seg registry alloc failed (%u B): flash recording OFF", (unsigned)(WF_REG_CAP * sizeof(wf_seg_reg_t)));
     /* Verify the persistent quiet mutex before owning any writer stream.
      * Once initialized it is not destroyed; close never falls back to unlocked I/O. */
     if (!flash_quiet_writer_lock(portMAX_DELAY)) {
@@ -1983,6 +1992,10 @@ void spectrogram_prepare_reboot(void)
  * строки кольца. static — не стек (httpd), вызов только под FSLOCK. */
 static void seg_rebuild_counters_from_disk(void)
 {
+    if (!s_seg_reg) {   /* audit F3: no registry - nothing to rebuild into */
+        ESP_LOGE(TAG, "segment registry missing: counters not rebuilt");
+        return;
+    }
     static wf_seg_range_snap_t rb_prev[WF_REG_CAP];
     int n_prev = 0;
     DIR *d = opendir(WF_SEG_DIR);

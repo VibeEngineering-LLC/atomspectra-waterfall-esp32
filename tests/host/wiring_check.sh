@@ -87,6 +87,9 @@ need spectrogram.c 1 'int rc = wf_v7_append_sync(&s_v7, &r, s_row_pack, WF_V7_WO
 need spectrogram.c 1 'if (rc != ASWF7_OK || !s_v7.closed_size || bytes != s_v7.closed_size)'
 need spectrogram.c 1 'if (!s_seg_fp && wf_open_may_try(&s_open_backoff, esp_timer_get_time())) {'
 need spectrogram.c 1 'rotate = wf_seg_params_changed(s_seg_interval, iv, s_seg_has_cal, s_seg_cal,'
+need spectrogram.c 2 'reg_set_info(idx, &scan.info);'   # 1.2.45 F2: seg_reconcile and the rebuild
+need spectrogram.c 1 'wf_seg_info_row(&s_seg_info, r.t, r.d_us, r.session, r.seq, s_seg_interval);'   # 1.2.45 F1
+need spectrogram.c 1 'if (!s_seg_reg) {   /* audit F3: no registry - nothing to rebuild into */'
 need web_waterfall.c 1 'char buf[WF_STATUS_BUF];'
 need spectrogram.c 3 'unlink(WF_REF_FILE);'   # wf_ref_save (перед rename), restore, start
 # #RB-STK-1: перезагрузка из esp_timer/sys_evt — в своей задаче
