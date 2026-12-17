@@ -8,6 +8,7 @@
 #include "wf_seg_pin.h"         // #REC-12 (sweep-A): пин чтения HTTP-слоем (host-pure)
 #include "wf_room_plan.h"       // F02: годен ли замер свободного места (host-pure)
 #include "wf_seg_seq.h"         // P-042 (sweep-A): seg_seq = max(NVS, шапки flash) (host-pure)
+#include "wf_seg_rid.h"         // 1.2.45: record_id из шапки ASWF 7 для /segments (host-pure)
 #include "wf_seg_rebuild_range.h"  // М3: [g0,g1) для leftover после неудачной очистки (host-pure)
 #include "calib_export.h"
 #include "wf_ref_plan.h"        // #AUD-DUP1: опора первой строки после перезагрузки (host-pure)
@@ -35,6 +36,7 @@
 #include <inttypes.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#include "wf_seg_info.h"   // 1.2.45: сведения о записи в сегменте (список записей страницы)
 #include <errno.h>       // #FW-65: ENOENT on unlink / opendir
 #include <stdatomic.h>
 #include <math.h>        // #FW-62: isnan для temp_at_open (t1 = NaN, пока -inf не прочитан)
@@ -176,12 +178,17 @@ static int64_t   s_seg_opened_us;          // F14: esp_timer при открыт
 // Тип wf_seg_reg_t и WF_SEG_REG_MAX объявлены в spectrogram.h — там же публичная
 // функция снимка для HTTP-слоя.
 #define WF_REG_CAP WF_SEG_REG_MAX
-static wf_seg_reg_t s_seg_reg[WF_REG_CAP];
+// 1.2.45: реестр — в PSRAM (256 записей по 60 Б), выделяется первым делом в spectrogram_init();
+// до этого NULL, поэтому reg_* и обходы реестра ниже проверяют указатель.
+static wf_seg_reg_t *s_seg_reg;
+static wf_seg_info_t s_seg_info;   // 1.2.45: сведения о записи ОТКРЫТОГО сегмента, копятся по строкам
+
 
 // Все reg_* вызываются УЖЕ ПОД LOCK() и сами лок не берут — иначе рекурсивный захват
 // в точках, где статус правится вместе с реестром одной транзакцией.
 static int reg_find(uint32_t idx)
 {
+    if (!s_seg_reg) return -1;
     for (int i = 0; i < WF_REG_CAP; i++)
         if (s_seg_reg[i].valid && s_seg_reg[i].idx == idx) return i;
     return -1;
@@ -189,6 +196,7 @@ static int reg_find(uint32_t idx)
 
 static int reg_free_slot(void)
 {
+    if (!s_seg_reg) return -1;
     for (int i = 0; i < WF_REG_CAP; i++)
         if (!s_seg_reg[i].valid) return i;
     return -1;
@@ -217,7 +225,35 @@ static void reg_add(uint32_t idx, uint32_t seg_seq, int64_t started_at)
     s_seg_reg[i].clean      = 0;
     s_seg_reg[i].fin_err    = 0;
     s_seg_reg[i].valid      = true;
+    s_seg_reg[i].session    = 0;   // 1.2.45: заполняет reg_set_info по строкам сегмента
+    s_seg_reg[i].first_seq  = 0;
+    s_seg_reg[i].t_first    = 0;
+    s_seg_reg[i].t_last     = 0;
+    s_seg_reg[i].step       = 0;
+    s_seg_reg[i].rid_ok     = 0;   // 1.2.45: record_id ставит reg_set_rid (открытие или шапка файла)
+    memset(s_seg_reg[i].record_id, 0, sizeof s_seg_reg[i].record_id);
 }
+// 1.2.45: сведения о записи (wf_seg_info.h) для списка записей страницы. Под LOCK.
+static void reg_set_info(uint32_t idx, const wf_seg_info_t *in)
+{
+    int i = reg_find(idx);
+    if (i < 0) return;
+    s_seg_reg[i].session   = in->session;
+    s_seg_reg[i].first_seq = in->first_seq;
+    s_seg_reg[i].t_first   = in->t_first;
+    s_seg_reg[i].t_last    = in->t_last;
+    s_seg_reg[i].step      = in->step;
+}
+// 1.2.45: record_id сегмента (шапка ASWF 7); ok=false — в списке null. Под LOCK.
+static void reg_set_rid(uint32_t idx, bool ok, const uint8_t id[16])
+{
+    int i = reg_find(idx);
+    if (i < 0) return;
+    s_seg_reg[i].rid_ok = ok ? 1 : 0;
+    if (ok) memcpy(s_seg_reg[i].record_id, id, 16);
+    else    memset(s_seg_reg[i].record_id, 0, 16);
+}
+
 // #FW-19 (sweep-A): начало диапазона строк сессии у только что открытого сегмента.
 static void reg_set_range(uint32_t idx, uint32_t g0)
 {
@@ -229,8 +265,10 @@ static void reg_set_range(uint32_t idx, uint32_t g0)
 // сессии теряют смысл: такие сегменты экспорт выдаёт как «старые» (по idx, целиком).
 static void reg_clear_ranges(void)
 {
+    if (!s_seg_reg) return;
     for (int i = 0; i < WF_REG_CAP; i++) { s_seg_reg[i].g0 = 0; s_seg_reg[i].g1 = 0; }
 }
+
 
 // Отсутствие записи здесь — рассинхрон (финализируем то, чего реестр не видел).
 // #FW-61: bytes — ФАКТИЧЕСКИЙ размер (stat), не формула (см. поле в spectrogram.h).
@@ -272,8 +310,10 @@ static void reg_remove(uint32_t idx)
 
 static void reg_clear_all(void)
 {
+    if (!s_seg_reg) return;
     for (int i = 0; i < WF_REG_CAP; i++) s_seg_reg[i].valid = false;
 }
+
 
 // Определение spectrogram_seg_registry_snapshot() — ниже по файлу, после макросов LOCK().
 
@@ -363,12 +403,15 @@ static void wait_after_seg_close(void)
 // #FW-60: единственная reg_*-функция, берущая лок сама — её зовёт HTTP-слой снаружи.
 // Копия по возрастанию idx: порядок нужен, чтобы листинг не прыгал между запросами.
 // Сортировка вставкой: массив до WF_SEG_REG_MAX (256) записей, худший случай ~32 тыс.
-// перестановок по 32 Б — доли миллисекунды на 240 МГц, лок держится только на время копии.
+// перестановок по 64 Б (1.2.45: реестр в PSRAM; время под локом не измерено, F10 разбора 1.2.45),
+// лок держится только на время копии.
 // #FW-19 (sweep-A): тело вынесено без захвата лока — экспорт снимает реестр вместе со
 // статусом и длительностями кольца под ОДНИМ LOCK (spectrogram_export_snapshot).
 static int reg_snapshot_locked(wf_seg_reg_t *out, int cap)
 {
     int n = 0;
+    if (!s_seg_reg) return 0;
+
     for (int i = 0; i < WF_REG_CAP && n < cap; i++) {
         if (!s_seg_reg[i].valid) continue;
         int j = n++;
@@ -666,6 +709,7 @@ static bool seg_finalize(void)
     LOCK();
     s_status.seg_count++;
     if (err) s_status.write_errors++;
+    reg_set_info(s_seg_cur, &s_seg_info);   // F-A: завершённый сегмент — шаг по строкам, как при загрузке (не зависит от перезагрузки)
     reg_mark_finalized(s_seg_cur, s_seg_rows, bytes);
     int ri = reg_find(s_seg_cur);
     if (ri >= 0) {
@@ -762,8 +806,11 @@ static bool seg_open_new(void)
     s_seg_prep_done = false;
     s_seg_row_err = 0;
     v6_seg_opened(s_seg_seq);
+    wf_seg_info_reset(&s_seg_info);   // 1.2.45: сведения о записи открытого сегмента копятся по строкам
+
     LOCK();
     reg_add(idx, s_seg_seq, started);
+    reg_set_rid(idx, true, id);   // 1.2.45: тот же id, что записан в шапку
     int ri = reg_find(idx);
     if (ri >= 0) s_seg_reg[ri].bytes = (uint32_t)s_v7.end;
     reg_set_range(idx, s_fs_flushed);
@@ -821,8 +868,9 @@ static bool flash_free_bytes(uint32_t *out)
 
     uint64_t segs = 0;
     LOCK();
-    for (int i = 0; i < WF_REG_CAP; i++) {
+    for (int i = 0; s_seg_reg && i < WF_REG_CAP; i++) {
         if (s_seg_reg[i].valid)
+
             segs += ((uint64_t)s_seg_reg[i].bytes + 4095u) / 4096u * 4096u;
     }
     UNLOCK();
@@ -885,6 +933,15 @@ static bool evict_oldest(void)
 // Неизвестное свободное место (ошибка замера) — не «места нет»: ничего не удаляется.
 static void make_room(uint32_t need)
 {
+    /* audit F3: no registry (its allocation failed at init) means nothing is known about the files:
+     * a full registry would be counted forever and every completed segment deleted. Delete nothing;
+     * the writer stores no row either (seg_write_row counts a write error per row, second pass F-B). */
+    static bool s_noreg_logged;
+    if (!s_seg_reg) {
+        if (!s_noreg_logged) ESP_LOGE(TAG, "segment registry missing: recording off, nothing is evicted");
+        s_noreg_logged = true;
+        return;
+    }
     static bool s_unknown_logged;
     for (;;) {
         uint32_t before = 0, after = 0;
@@ -1084,6 +1141,10 @@ typedef struct {
     uint32_t rows, seq;
     int64_t started;
     uint8_t format, clean;
+    wf_seg_info_t info;   // 1.2.45: сведения о записи по строкам файла
+    bool rid_ok;          // 1.2.45: record_id из шапки ASWF 7
+    uint8_t rid[16];
+
 } seg_scan_t;
 static seg_scan_t seg_scan(FILE *f, uint32_t idx, uint32_t bytes)
 {
@@ -1093,10 +1154,18 @@ static seg_scan_t seg_scan(FILE *f, uint32_t idx, uint32_t bytes)
     if (fread(sig, 1, sizeof sig, f) != sizeof sig) return out;
     if (!memcmp(sig, "ASW7", 4)) {
         out.format = 7; out.seq = idx; out.clean = WF6_CLEAN_FALSE;
+        {   /* 1.2.45: record_id from the header prefix + JSON; the reader below starts after the signature again */
+            uint8_t hb[WF_SEG_RID_PROBE];
+            rewind(f);
+            size_t hn = fread(hb, 1, sizeof hb, f);
+            out.rid_ok = wf_seg_rid_parse(hb, hn, out.rid);
+            if (fseek(f, 4, SEEK_SET) != 0) return out;
+        }
         wf_v7_cursor_t c;
         if (!wf_v7_read_open(f, &c)) return out;
         wf_v7_record_t row;
         while (wf_v7_read_next(f, &c, NULL, 0, &row) == 1) {
+            wf_seg_info_row(&out.info, row.end_ticks, row.duration_us, row.session, row.seq);
             if (c.rows == 1 && row.end_ticks != INT64_MIN &&
                 row.duration_us <= (uint64_t)INT64_MAX / 10u &&
                 row.end_ticks >= (int64_t)(row.duration_us * 10u))
@@ -1157,6 +1226,9 @@ static void seg_reconcile(void)
                 s_seg_reg[ri].format = scan.format;
                 s_seg_reg[ri].clean = scan.clean;
                 s_seg_reg[ri].fin_err = scan.clean == WF6_CLEAN_FALSE ? WF_FIN_NOT_FINALIZED : 0;
+                reg_set_info(idx, &scan.info);   // 1.2.45
+                reg_set_rid(idx, scan.rid_ok, scan.rid);
+
             }
             UNLOCK();
             completed++;
@@ -1189,6 +1261,11 @@ void spectrogram_init(void)
     s_lock    = xSemaphoreCreateMutex();
     s_fs_lock = xSemaphoreCreateMutex();
     memset(&s_status, 0, sizeof(s_status));
+    // 1.2.45: реестр сегментов — в PSRAM (освобождает ~10 КБ внутренней памяти), запасной путь — куча
+    if (!s_seg_reg) s_seg_reg = heap_caps_calloc(WF_REG_CAP, sizeof(wf_seg_reg_t), MALLOC_CAP_SPIRAM);
+    if (!s_seg_reg) s_seg_reg = calloc(WF_REG_CAP, sizeof(wf_seg_reg_t));
+    if (!s_seg_reg)   /* audit F3: loud refusal - no recording, no eviction (make_room), no rebuild */
+        ESP_LOGE(TAG, "seg registry alloc failed (%u B): flash recording OFF", (unsigned)(WF_REG_CAP * sizeof(wf_seg_reg_t)));
     /* Verify the persistent quiet mutex before owning any writer stream.
      * Once initialized it is not destroyed; close never falls back to unlocked I/O. */
     if (!flash_quiet_writer_lock(portMAX_DELAY)) {
@@ -1275,6 +1352,12 @@ static wf_open_backoff_t s_open_backoff;    // pause between failed segment open
 static uint32_t          s_seg_open_fail;   // number of failed segment opens
 static bool seg_write_row(const uint8_t *row, uint16_t dur, float temp, const wf_row_meta_t *meta, uint32_t g, uint32_t row_epoch)
 {
+    if (!s_seg_reg) {   /* second pass F-B: no registry - no row is stored; a write error per row, visible in the status */
+        LOCK();
+        s_status.write_errors++;
+        UNLOCK();
+        return false;
+    }
     (void)temp; /* Unsupported metadata remains in the live RAM/export path. */
     uint8_t code = 2;   /* 1.2.44: G64 when shorter than RAW16; encoded outside FSLOCK */
     uint32_t plen = s_g64 ? wf_v7_pack_row((const uint16_t *)row, WF_CHANNELS, s_g64,
@@ -1352,6 +1435,10 @@ static bool seg_write_row(const uint8_t *row, uint16_t dur, float temp, const wf
     s_seg_rows++;
     LOCK();
     s_status.flash_rows++;
+    wf_seg_info_row(&s_seg_info, r.t, r.d_us, r.session, r.seq);   // 1.2.45: после успешной записи строки
+    wf_seg_info_t pub = s_seg_info;   // F1: пока у строк сегмента нет длительности, шаг открытого сегмента — интервал
+    pub.step = wf_seg_info_open_step(&s_seg_info, s_seg_interval);
+    reg_set_info(s_seg_cur, &pub);
     reg_update_open(s_seg_cur, s_seg_rows, (uint32_t)s_v7.end, g + 1);
     UNLOCK();
     FSUNLOCK();
@@ -1938,6 +2025,10 @@ void spectrogram_prepare_reboot(void)
  * строки кольца. static — не стек (httpd), вызов только под FSLOCK. */
 static void seg_rebuild_counters_from_disk(void)
 {
+    if (!s_seg_reg) {   /* audit F3: no registry - nothing to rebuild into */
+        ESP_LOGE(TAG, "segment registry missing: counters not rebuilt");
+        return;
+    }
     static wf_seg_range_snap_t rb_prev[WF_REG_CAP];
     int n_prev = 0;
     DIR *d = opendir(WF_SEG_DIR);
@@ -1985,6 +2076,8 @@ static void seg_rebuild_counters_from_disk(void)
             s_seg_reg[ri].format = scan.format;
             s_seg_reg[ri].clean = scan.clean;
             s_seg_reg[ri].fin_err = scan.clean == WF6_CLEAN_FALSE ? WF_FIN_NOT_FINALIZED : 0;
+            reg_set_info(idx, &scan.info);   // 1.2.45 (F2): сведения о записи — из файла, не от прежнего сегмента слота
+            reg_set_rid(idx, scan.rid_ok, scan.rid);   // 1.2.45: record_id — из шапки файла, не от прежнего сегмента слота
         } else
             ESP_LOGW(TAG, "segment registry full");
         UNLOCK();

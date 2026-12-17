@@ -53,8 +53,35 @@ nav .on{ font-weight:600; color:#e8efe2; border-bottom:2px solid var(--accent); 
 #cur{ position:absolute; left:0; top:0; pointer-events:none; width:100%; height:100%; }
 #hud{ position:absolute; right:8px; top:8px; background:rgba(8,10,8,.7); padding:6px 10px; font-size:11px; color:#aeb6a8; white-space:pre; border:1px solid #283024; border-radius:6px; line-height:1.5; }
 /* #AWF-UI-4: справа от спектрограммы слайдер (ширина + зазор); срез получает такой же правый отступ → края областей данных совпадают */
-#wf-row{ --wf-slider:16px; --wf-gap:8px; display:flex; gap:var(--wf-gap); align-items:stretch; }
-#slc-box{ --wf-slider:16px; --wf-gap:8px; padding:0 calc(16px + var(--wf-slider) + var(--wf-gap)) 14px 16px; }
+#wf-row{ --wf-slider:16px; --wf-gap:8px; --wf-tax:60px; display:flex; gap:var(--wf-gap); align-items:stretch; }
+#slc-box{ --wf-slider:16px; --wf-gap:8px; --wf-tax:60px; padding:0 calc(16px + var(--wf-slider) + var(--wf-gap)) 14px calc(16px + var(--wf-tax) + var(--wf-gap)); }
+#cbar{ flex:0 0 56px; width:56px; align-self:flex-start; }
+.recnote{ color:#e8b04a; margin:2px 0 6px; font-size:12px; }
+.rec-wrap{ overflow-x:auto; margin-top:4px; border:1px solid var(--bd); border-radius:10px; }
+.rec-table{ width:100%; min-width:640px; border-collapse:collapse; font-size:12px; }
+.rec-table th{ text-align:left; font-weight:500; font-size:11px; color:var(--dim); padding:8px 12px; border-bottom:1px solid var(--bd); background:#0d110c; white-space:nowrap; }
+.rec-table th.num{ text-align:right; }
+.rec-table td{ padding:0 12px; height:36px; border-bottom:1px solid #1a2018; color:var(--txt); white-space:nowrap; vertical-align:middle; }
+.rec-table tbody tr:last-child td{ border-bottom:0; }
+.rec-table .num{ text-align:right; font-variant-numeric:tabular-nums; }
+.rec-table tr.rec-row:hover td{ background:#131812; }
+.rec-table tr.on td{ background:var(--accent-dim); }
+.rec-table tr.rec-row.on td:first-child{ box-shadow:inset 3px 0 0 var(--accent); }
+.rc-start{ color:#e8efe2; font-weight:600; }
+.rec-table td.rc-act{ text-align:right; }
+.rc-act > *{ margin-left:6px; vertical-align:middle; }
+.btn.xs{ padding:3px 9px; font-size:11.5px; border-radius:6px; }
+.btn.xs.link{ background:transparent; border-color:transparent; color:var(--accent); }
+.rec-table tr.rec-file td{ height:30px; font-size:11.5px; color:#aeb6a8; background:#0b0e0a; }
+.rec-table tr.rec-file.on td{ background:rgba(52,211,192,.06); }
+.rec-table td.rc-fname{ padding-left:28px; overflow:hidden; text-overflow:ellipsis; max-width:280px; }
+.rc-dim{ color:var(--dim); }
+.badge{ border-radius:999px; padding:2px 9px; font-size:11px; border:1px solid; white-space:nowrap; }
+.badge.run{ color:#e8b04a; border-color:rgba(232,176,74,.5); background:rgba(232,176,74,.1); }
+.badge.done{ color:var(--dim); border-color:#2a322a; background:#121711; }
+.badge.on{ color:var(--accent); border-color:rgba(52,211,192,.5); background:var(--accent-dim); }
+#bRecLive[hidden]{ display:none; }
+#tax{ flex:0 0 var(--wf-tax); width:var(--wf-tax); align-self:flex-start; }   /* 1.2.45: шкала времени — своя колонка, картинка начинается правее */
 #wf-row #wrap-wf{ flex:1 1 auto; min-width:0; }
 #wf-sb{ position:relative; flex:0 0 var(--wf-slider); width:var(--wf-slider); }   /* #AWF-UI-1 (проход A №1): слайдер вне потока — высоту ряда задаёт только канвас, иначе при малой WFHd #cur растягивается по высоте слайдера */
 #wf-scroll{ writing-mode:vertical-lr; -webkit-appearance:slider-vertical; width:100%; position:absolute; left:0; top:0; height:100%; margin:0; cursor:pointer; accent-color:var(--accent); background:#10140f; border:1px solid var(--bd); border-radius:8px; }
@@ -64,6 +91,7 @@ nav .on{ font-weight:600; color:#e8efe2; border-bottom:2px solid var(--accent); 
 .seg button{ padding:6px 11px; font-size:11.5px; cursor:pointer; border:none; background:transparent; color:#9aa496; }
 .seg button.on{ background:var(--accent); color:#0c1206; font-weight:700; }
 .help{ font-size:11.5px; color:#7c887c; line-height:1.55; max-width:1100px; }
+#recPanel .help{ max-width:none; }   /* таблица записей — на всю ширину панели (ограничение 1100px — для текста справок) */
 .help summary{ cursor:pointer; color:var(--accent); padding:7px 0; }
 .help code{ color:#f0c45a; background:#0c0f0b; padding:1px 5px; border-radius:3px; font-size:11px; }
 .help b{ color:#aeb6a8; }
@@ -151,7 +179,7 @@ nav a,nav span{ padding:12px 10px; }
 <span class="ind" id="diskwrap" data-i18n-title="lbl.disk_title" title="Файл, в который идёт запись стрима (браузер показывает только имя, не путь к папке)" style="display:none"><span data-i18n="lbl.disk">&#128190; Диск:</span> <b id="disktxt">—</b></span>
 <span class="ind" id="segwrap" data-i18n-title="lbl.seg_title" title="Завершённые сегменты водопада на Flash платы (единица автономной записи и забора)"><span data-i18n="lbl.seg">&#128190; Сегменты</span> <b id="segtxt">0</b><span id="seglost" class="err" style="margin-left:6px;display:none"></span><span id="segevict" class="warn" style="margin-left:6px;display:none"></span></span>
 </div>
-<details class="help" style="margin-top:6px"><summary data-i18n="seglist.title">Сегменты на флеше</summary><div id="segList" style="overflow-x:auto;font-size:12px">&mdash;</div></details>
+<!-- 1.2.45: «Записи на флеше» — отдельной панелью ниже среза спектра (#recPanel) -->
 </section>
 
 <section class="panel">
@@ -162,17 +190,21 @@ nav a,nav span{ padding:12px 10px; }
 <label class="lbl"><span data-i18n="lbl.palette">Палитра</span> <span class="sw" id="palSw" data-i18n-title="lbl.palette_title" title="Сменить цветовую палитру" onclick="openPalette()"></span> <span id="palName" style="color:var(--accent);font-size:11.5px">Inferno</span></label>
 <label class="lbl"><span data-i18n="lbl.channels">Каналы</span> <input class="inp" type="number" id="chLo" min="0" max="8191" value="0"> – <input class="inp" type="number" id="chHi" min="1" max="8191" value="8191"></label>
 <button class="btn sm" id="bFit" data-i18n="btn.fit_reset">сброс зума</button>
+<button class="btn sm green" id="bRecLive" hidden data-i18n="rec.live" data-i18n-title="rec.live_title" title="Вернуться к идущей записи: строки дочитываются по мере записи">⟲ к текущей записи</button>
+<button class="btn sm" id="bRecFit" data-i18n="rec.fitbtn">вся запись ⇄ подробно</button>
 <button class="btn sm" id="bNuc" data-i18n-title="btn.lines_title" title="Показать/скрыть выбранные линии нуклидов — сам выбор не меняется"></button>
 </div>
 </section>
 
 <section class="panel pad">
 <div id="wf-row">
+<canvas id="tax" width="60" height="520" aria-hidden="true"></canvas>
 <div id="wrap-wf">
 <canvas id="wf" width="900" height="520"></canvas>
 <canvas id="cur" width="900" height="520"></canvas>
 <div id="hud"></div>
 </div>
+<canvas id="cbar" width="56" height="520" data-i18n-title="rec.cbar_title" title="Цветовая шкала: имп/с на канал"></canvas>
 <div id="wf-sb"><input id="wf-scroll" type="range" min="0" max="0" value="0" step="1" title="прокрутка истории спектрограммы / spectrogram history scroll" aria-label="spectrogram scroll"></div>
 </div>
 <div id="wf-grip" role="separator" aria-orientation="horizontal" tabindex="0" aria-valuemin="160" aria-valuemax="900" aria-valuenow="520"></div>
@@ -192,6 +224,10 @@ nav a,nav span{ padding:12px 10px; }
 </div>
 </section>
 
+<section class="panel pad" id="recPanel">
+<details class="help" open><summary data-i18n="seglist.title">Записи на флеше</summary>
+<div id="segList">&mdash;</div></details>
+</section>
 <section class="panel pad">
 <details class="help" id="oflCard">
 <summary data-i18n="ofl.summary">&#128228; Автономная выгрузка сегментов (HTTP на ваш ПК/NAS)</summary>
@@ -278,7 +314,10 @@ var DICT={
   "log.ws_open":"WS подключён","log.ws_closed":"WS закрыт, переподключение…",
   "log.backfill":"backfill: %1 строк, first #%2","log.backfill_err":"backfill err: ",
   "log.history":"с флеша: %1 строк","log.history_err":"флеш-история: ошибка ",
-  "seglist.title":"Сегменты на флеше","seglist.start":"Начало","seglist.rows":"Строк","seglist.size":"Размер","seglist.state":"Состояние",
+  "rec.partial":"запись загружена не полностью: не прочитано строк %1","rec.thin":"длинная запись: показана каждая %1-я строка","rec.lost":"строк без времени не показано: %1",
+  "rec.mb":"МБ","rec.shown":"показана","rec.live":"⟲ к текущей записи","rec.live_title":"Вернуться к идущей записи: строки дочитываются по мере записи",
+  "rec.start":"Начало","rec.dur":"Длительность","rec.step":"Шаг","rec.s":"с","rec.running":"идёт","rec.done":"завершена","rec.open":"открыть","rec.files":"файлы: %1","rec.cps":"имп/с","rec.gap":"разрыв","rec.last":"последняя строка ·","rec.fitbtn":"вся запись ⇄ подробно","rec.cbar_title":"Цветовая шкала: имп/с на канал","hud.rec":"запись","hud.avg":"строка экрана","log.rec_open":"запись %1: %2 строк",
+  "seglist.title":"Записи на флеше","seglist.start":"Начало","seglist.rows":"Строк","seglist.size":"Размер","seglist.state":"Состояние",
   "seglist.kb":"КБ","seglist.open":"открыт (пишется)","seglist.closed":"закрыт","seglist.damaged":"не закрыт","seglist.dl":"Скачать","seglist.empty":"сегментов нет","seglist.err":"список недоступен",
   "log.disk_write_err":"диск: write err ","log.disk_start_fsa":"диск: запись начата → %1 (потоковая)",
   "log.disk_fsa_fail":"диск: FSA fail (%1), переключаюсь в режим ОЗУ-буфера",
@@ -342,7 +381,10 @@ var DICT={
   "pal.title":"Colour palette",
   "log.ws_open":"WS connected","log.ws_closed":"WS closed, reconnecting…",
   "log.history":"from flash: %1 rows","log.history_err":"flash history error: ",
-  "seglist.title":"Segments on flash","seglist.start":"Start","seglist.rows":"Rows","seglist.size":"Size","seglist.state":"State",
+  "rec.partial":"record not fully loaded: %1 rows not read","rec.thin":"long record: every %1th row shown","rec.lost":"rows without time not shown: %1",
+  "rec.mb":"MB","rec.shown":"shown","rec.live":"⟲ back to the live record","rec.live_title":"Return to the running record: rows are read as they are written",
+  "rec.start":"Start","rec.dur":"Duration","rec.step":"Step","rec.s":"s","rec.running":"running","rec.done":"finished","rec.open":"open","rec.files":"files: %1","rec.cps":"cps","rec.gap":"gap","rec.last":"last row ·","rec.fitbtn":"whole record ⇄ detailed","rec.cbar_title":"Colour scale: counts/s per channel","hud.rec":"record","hud.avg":"screen row","log.rec_open":"record %1: %2 rows",
+  "seglist.title":"Records on flash","seglist.start":"Start","seglist.rows":"Rows","seglist.size":"Size","seglist.state":"State",
   "seglist.kb":"KB","seglist.open":"open (recording)","seglist.closed":"closed","seglist.damaged":"not closed","seglist.dl":"Download","seglist.empty":"no segments","seglist.err":"list unavailable",
   "log.backfill":"backfill: %1 rows, first #%2","log.backfill_err":"backfill err: ",
   "log.disk_write_err":"disk: write err ","log.disk_start_fsa":"disk: recording started → %1 (streaming)",
@@ -385,6 +427,7 @@ i18nInit(DICT,{
   try{if(typeof applyRecState==="function")applyRecState();}catch(e){}   // #REC-7: «● ЗАПИСЬ»/«● REC» сразу на новом языке
   try{if((dskWritable||dskMemChunks)&&typeof updDiskInd==="function")updDiskInd();}catch(e){}
   try{if(typeof updGrip==="function")updGrip();}catch(e){}   // #AWF-UI-6 №6: подсказка/aria ручки на новом языке
+  try{if(typeof recRender==="function")recRender();}catch(e){}   // 1.2.45: карточки записей на новом языке
   try{if(typeof draw==="function")draw();}catch(e){}
  }
 });
@@ -487,11 +530,125 @@ function wfhRowNo(gIdx,shift){return gIdx-shift;}
 function wfhLiveSec(gIdx,shift,startedAt,iv){return (startedAt>0?startedAt:0)+wfhRowNo(gIdx,shift)*iv;}
 /* slider value v = rows behind the newest -> viewBottom (-1 = live), floor of the window = baseIndex+wfhWin(n,h)-1 */
 function wfhSliderBottom(v,lastIdx,baseIndex,n,h){if(!(v>0))return -1;var lo=baseIndex+wfhWin(n,h)-1;var bottom=lastIdx-v;if(bottom<lo)bottom=lo;return bottom>=lastIdx?-1:bottom;}
+/* 1.2.45: brightness in counts/s. Row seconds: flash duration (dur>0), else the header interval seen when the row arrived (iv), else the current header interval (fb). */
+function wfRowSec(dur,iv,fb){return dur>0?dur:(iv>0?iv:(fb>0?fb:1));}
+/* log scale keeps the pre-1.2.45 curve of a 5-s row: log1p(counts)=log1p(cps*5); lin: K cancels */
+var WF_LOGK=5, WF_NORM_MIN=1/WF_LOGK;
+function wfBright(cps,gfac,norm,mode){return mode==="log"?Math.log1p(cps*gfac*WF_LOGK)/Math.log1p(norm*WF_LOGK):(cps*gfac)/norm;}
+function wfNormFmt(v){return v>=10?String(Math.round(v)):v.toFixed(2);}
+/* 1.2.45 «Одна запись»: строка под пикселем y (0 = верх = новейшая). Строк меньше высоты -> растяжение: полоса h/n пикселей на строку; иначе 1 строка = 1 пиксель (wfhRowAt) */
+function wfrRowAt(y,bottom,baseIndex,n,h){if(n>0&&n<h){var r=n-1-Math.floor(Math.floor(y)*n/h);return r<0?0:(r>=n?n-1:r);}return wfhRowAt(y,bottom,baseIndex);}
+/* обратная к wfBright: имп/с, которым соответствует доля t шкалы (подписи цветовой шкалы) */
+function wfBrightInv(t,gfac,norm,mode){return mode==="log"?Math.expm1(t*Math.log1p(norm*WF_LOGK))/(gfac*WF_LOGK):t*norm/gfac;}
 /*WFH-MATH-END*/
+/*WFR-MATH-BEGIN 1.2.45 «Одна запись»: записи из списка сегментов, сетка времени записи, порции /history (тесты: test/web/wf_record_test.mjs) */
+var WFR_JOIN_S=120, WFR_BASE_CAP=768, WFR_LOAD_MAX=2048;
+/* Запись = подряд идущие сегменты одного шага. Новая запись: смена шага; смена сессии, если между концами строк больше 2*шаг+120 с;
+   время назад больше чем на шаг (F9); появление или пропажа времени у строк (F8: запись без времени идёт по номеру строки).
+   Стоп/Старт и перезагрузку с автостартом по файлам не различить (обе дают новую сессию с seq 0, флагов в строке нет), поэтому короткий
+   разрыв при том же шаге считается перезагрузкой (та же запись, видимый разрыв), длинный — новой записью.
+   Сегмент без поля шага (старая прошивка) — отдельная запись только для скачивания; шаг 0 (строки без длительности, F1) — продолжение
+   текущей записи той же сессии, иначе только для скачивания. Пустой открытый сегмент продолжает текущую запись. */
+function wfrGroup(segs){
+ var a=(segs||[]).slice().sort(function(x,y){return x.idx-y.idx;}),out=[],cur=null;
+ for(var i=0;i<a.length;i++){
+  var e=a[i];
+  if(!(e.rows>0)){if(!e.finalized&&cur)cur.running=true;continue;}
+  var st=e.step>0?e.step:(e.step===0&&cur&&e.session===cur.lastSession?cur.step:0);
+  if(!(st>0)){out.push({segs:[e],step:0,legacy:true,notime:false,t_first:0,t_last:0,rows:e.rows,bytes:e.bytes||0,running:!e.finalized,sessions:0});cur=null;continue;}
+  var nt=!(e.t_last>0),g=cur?e.t_first-cur.t_last:0;
+  var join=!!cur&&cur.step===st&&cur.notime===nt&&(nt?e.session===cur.lastSession:(g>=-st&&(e.session===cur.lastSession||g<=2*st+WFR_JOIN_S)));
+  if(!join){cur={segs:[],step:st,legacy:false,notime:nt,t_first:e.t_first,t_last:e.t_last,rows:0,bytes:0,running:false,sessions:0,lastSession:null};out.push(cur);}
+  cur.segs.push(e);cur.rows+=e.rows;cur.bytes+=e.bytes||0;
+  if(e.t_last>cur.t_last)cur.t_last=e.t_last;
+  if(e.session!==cur.lastSession){cur.sessions++;cur.lastSession=e.session;}
+  cur.running=!e.finalized;
+ }
+ return out;
+}
+/* начало записи (с): конец первой строки минус шаг; запись без времени — 0 */
+function wfrStart(r){return r.notime?0:r.t_first-r.step;}
+/* длительность «ч:мм:сс» */
+function wfrDur(s){s=Math.max(0,Math.round(s));var h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return h+":"+(m<10?"0":"")+m+":"+(x<10?"0":"")+x;}
+/* базовая сетка записи: ячейка = k шагов, k — наименьшее целое, при котором ячеек не больше cap; без времени — по числу строк */
+function wfrGridNew(r,cap){var c=cap||WFR_BASE_CAP,t0=wfrStart(r),n1=Math.max(1,r.notime?r.rows:Math.ceil((r.t_last-t0)/r.step)),k=Math.max(1,Math.ceil(n1/c));return{t0:t0,step:r.step,k:k,span:k*r.step,sum:[],cnt:[],cap:c,notime:!!r.notime,n:0,lost:0};}
+/* ячейка строки — по середине строки (конец - шаг/2): устойчиво к дрожанию конца на ±1 с */
+function wfrSlot(G,end){return Math.floor((end-G.step/2-G.t0)/G.span);}
+/* ячеек стало 2*cap (запись выросла после открытия): ячейка вдвое длиннее, соседние складываются (F7: память и счёт ограничены) */
+function wfrMerge(G){
+ var s2=[],c2=[];
+ for(var j=0;j<G.sum.length;j+=2){
+  var a=G.sum[j],b=j+1<G.sum.length?G.sum[j+1]:null,acc=a||b||null;
+  if(a&&b){acc=new Float32Array(a.length);for(var i=0;i<a.length;i++)acc[i]=a[i]+(i<b.length?b[i]:0);}
+  s2.push(acc);c2.push(G.cnt[j]+(j+1<G.cnt.length?G.cnt[j+1]:0));
+ }
+ G.sum=s2;G.cnt=c2;G.k*=2;G.span*=2;
+}
+/* строка с флеша: counts, end и dur (с) из файла (dur=0 -> шаг). В ячейке копится имп/с * шаг (отсчёты, приведённые к длительности шага).
+   Запись без времени (F8): строка ставится по номеру (every — прореживание, F5). Строка без времени в записи со временем не ставится (G.lost). */
+function wfrAdd(G,end,dur,counts,every){
+ if(G.notime){end=G.t0+(G.n+1)*G.step;G.n+=every>1?every:1;}
+ var s=wfrSlot(G,end);if(s<0){G.lost++;return -1;}
+ while(s>=2*G.cap){wfrMerge(G);s=wfrSlot(G,end);}
+ while(G.sum.length<=s){G.sum.push(null);G.cnt.push(0);}
+ var f=G.step/(dur>0?dur:G.step),a=G.sum[s];
+ if(!a){a=new Float32Array(counts.length);G.sum[s]=a;}
+ for(var i=0;i<counts.length&&i<a.length;i++)a[i]+=counts[i]*f;
+ G.cnt[s]++;return s;
+}
+/* показ: m базовых ячеек на строку экрана (fit: строк не больше h); значение — среднее по строкам записи (сумма / число строк); пустая -> null (разрыв) */
+function wfrView(G,h,fit){
+ var n=G.sum.length,m=fit?Math.max(1,Math.ceil(n/Math.max(1,h))):1,rows=[],ts=[];
+ for(var j=0;j*m<n;j++){
+  var acc=null,c=0;
+  if(m===1&&G.cnt[j]===1){acc=G.sum[j];c=1;}
+  else{for(var s=j*m;s<(j+1)*m&&s<n;s++){var a=G.sum[s];if(!a)continue;if(!acc)acc=new Float32Array(a.length);for(var i=0;i<a.length;i++)acc[i]+=a[i];c+=G.cnt[s];}}
+  if(acc&&c>1){for(var q=0;q<acc.length;q++)acc[q]/=c;}
+  rows.push(acc);ts.push(G.t0+(j+1)*m*G.span);
+ }
+ return{rows:rows,ts:ts,m:m};
+}
+var WFR_TSTEPS=[1,2,5,10,15,30,60,120,300,600,900,1800,3600,7200,10800,21600,43200,86400];
+/* тики шкалы времени: интервал [tBot,tTop] (с) на высоте h px; шаг — наименьший из ряда, дающий >= minPx пикселей; y = 0 вверху (tTop) */
+function wfrTicks(tTop,tBot,h,minPx){
+ var d=tTop-tBot,out=[];if(!(d>0)||!(h>0))return out;
+ var st=WFR_TSTEPS[WFR_TSTEPS.length-1];
+ for(var i=0;i<WFR_TSTEPS.length;i++){if(WFR_TSTEPS[i]*h/d>=minPx){st=WFR_TSTEPS[i];break;}}
+ for(var t=Math.ceil(tBot/st)*st;t<=tTop;t+=st)out.push({t:t,y:(tTop-t)/d*h,st:st});
+ return out;
+}
+/* видимый интервал времени: ts[li] — конец строки экрана, span — её длительность; растяжение (n<h) — вся запись, иначе окно h строк от bottom */
+function wfrRange(ts,span,bottom,baseIndex,n,h){if(!n)return null;if(n<h)return{tTop:ts[n-1],tBot:ts[0]-span};var li=bottom-baseIndex;if(li<0||li>=n)return null;return{tTop:ts[li],tBot:ts[li]-h*span};}
+/* ответ /history (ASWH): [{end,dur,session,seq,counts}]; число строк — по длине ответа (в заголовке только верхняя граница) */
+function wfrParseH(ab){
+ var out=[];if(!ab||ab.byteLength<12)return out;var dv=new DataView(ab);
+ if(String.fromCharCode(dv.getUint8(0),dv.getUint8(1),dv.getUint8(2),dv.getUint8(3))!=="ASWH")return out;
+ var ch=dv.getUint32(4,true),rs=16+ch*2,n=Math.floor((ab.byteLength-12)/rs);
+ for(var i=0;i<n;i++){var o=12+i*rs;out.push({end:dv.getUint32(o,true),dur:dv.getUint32(o+4,true),session:dv.getUint32(o+8,true),seq:dv.getUint32(o+12,true),counts:new Uint16Array(ab.slice(o+16,o+rs))});}
+ return out;
+}
+/* строки сегмента порциями по 256 начиная со skip0, каждая every-я (F5: прореживание длинной записи); fetchAb(url) -> ArrayBuffer,
+   onRows(массив строк); возвращает число прочитанных строк; следующая позиция в файле = skip0 + прочитано * every */
+async function wfrLoadSeg(fetchAb,idx,skip0,onRows,every){
+ var ev=every>1?every:1,skip=skip0||0,tot=0;
+ for(;;){var r=wfrParseH(await fetchAb("/api/waterfall/history?seg="+idx+"&skip="+skip+"&rows=256"+(ev>1?"&every="+ev:"")));if(r.length)onRows(r);tot+=r.length;skip+=r.length*ev;if(r.length<256)break;}
+ return tot;
+}
+/* прореживание при открытии (F5): по сети не больше max (WFR_LOAD_MAX) строк записи */
+function wfrEvery(rows,max){return Math.max(1,Math.ceil((rows||0)/(max||WFR_LOAD_MAX)));}
+/* непрочитанные строки завершённых сегментов записи: pos[idx] — позиция чтения (F6: запись неполная, пока сумма > 0) */
+function wfrMissing(r,pos){var m=0;for(var i=0;i<r.segs.length;i++){var e=r.segs[i],p=pos[e.idx]||0;if(e.finalized&&e.rows>p)m+=e.rows-p;}return m;}
+/* та же запись в новом списке — есть общий сегмент (F5: вытеснение старейшего сегмента кольцом не перечитывает запись) */
+function wfrSame(a,b){if(!a||!b)return false;for(var i=0;i<a.segs.length;i++)for(var j=0;j<b.segs.length;j++)if(a.segs[i].idx===b.segs[j].idx)return true;return false;}
+/* показана текущая (последняя) запись или нечего показывать — кнопка «к текущей записи» не нужна */
+function wfrIsLive(list,open){var cur=list&&list.length?list[list.length-1]:null;return !open||!cur||cur.legacy||wfrSame(cur,open);}
+/*WFR-MATH-END*/
 var MAXROWS=2048;
 var rows=[];
 var baseIndex=0, idxShift=0;
 var rowTs=[], rowDur=[];   // 1.2.44: per-row end time (unix s) and duration (s) for flash-history rows; 0 = live ring row
+var rowIv=[];   // 1.2.45: header interval (s) when a ring/live row arrived; 0 for flash-history rows (their seconds = rowDur)
+function rowSec(li){return wfRowSec(rowDur[li],rowIv[li],intervalSec);}
 var calib=null, serial="", intervalSec=5, startedAt=0;
 /* #AWF-12b F2 (release-gate-1.2.28-code.md): единый признак "калибровка
    задана" — см. web/index.html (та же логика, продублирована — страницы
@@ -602,7 +759,7 @@ function nucAny(){for(var k in nucShow){if(nucShow[k])return true;}return false;
 var nucVis=(function(){try{return localStorage.getItem("aswf-nuc-vis")!=="0";}catch(e){return true;}})();
 function syncNucBtn(){var b=document.getElementById("bNuc");if(!b)return;b.textContent=t("btn.lines")+": "+(nucVis?t("st.on"):t("st.off"));b.style.opacity=nucVis?"":"0.55";}
 
-var normMax=64, drawSeq=0;
+var normMax=64/WF_LOGK, drawSeq=0;   // 1.2.45: counts/s
 function rowMax(r){var m=0;for(var i=chLo;i<chHi&&i<r.length;i++){if(r[i]>m)m=r[i];}return m;}
 
 /* #AWF-UI-5: заливка спектрограммы в контекст w×h: строка буфера = 1 пиксель по высоте (y -> bottom-y), ниже буфера тёмное; нормировка — текущая normMax */
@@ -612,20 +769,18 @@ function paintHeat(ctx,w,h,bottom){
  var span=chHi-chLo; if(span<1)span=1;
  var gfac=gain/40.0;
  for(var y=0;y<h;y++){
-  var gIdx=bottom-y;
-  var li=gIdx-baseIndex;
+  var li=wfrRowAt(y,bottom,baseIndex,rows.length,h);   // 1.2.45: мало строк — полосы на всю высоту
   var off=y*w*4;
-  if(li<0||li>=rows.length){
-   for(var x=0;x<w;x++){var o=off+x*4;data[o]=8;data[o+1]=10;data[o+2]=8;data[o+3]=255;}
+  if(li<0||li>=rows.length||!rows[li]){
+   var gap=(li>=0&&li<rows.length);   // 1.2.45: разрыв записи — штриховка, вне данных — тёмное поле
+   for(var x=0;x<w;x++){var o=off+x*4,gv=gap?(((x+y)&7)===0?46:20):8;data[o]=gv;data[o+1]=gap?gv:10;data[o+2]=gv;data[o+3]=255;}
    continue;
   }
-  var row=rows[li];
+  var row=rows[li], rs=rowSec(li);
   for(var x=0;x<w;x++){
    var c=chLo+Math.floor(x/w*span);
    var v=(c>=0&&c<row.length)?row[c]:0;
-   var t;
-   if(scaleMode==="log"){t=Math.log1p(v*gfac)/Math.log1p(normMax);}
-   else{t=(v*gfac)/normMax;}
+   var t=wfBright(v/rs,gfac,normMax,scaleMode);
    var col=cmap(t);
    var o=off+x*4;
    data[o]=col[0]|0;data[o+1]=col[1]|0;data[o+2]=col[2]|0;data[o+3]=255;
@@ -638,15 +793,20 @@ function draw(){
  drawSeq++;   // #AWF-UI-6 №2: версия кадра для кэша bitmap оверлея
  var lastIdx=baseIndex+rows.length-1;
  var bottom=(viewBottom<0)?lastIdx:viewBottom;
- var seenMax=1;
+ var seenMax=WF_NORM_MIN;
+ if(recView){   // 1.2.45: норма — по всей показанной записи (все строки экрана), не по окну
+  normMax=wfMemo(recNormSlot,recGen+"/"+chLo+"/"+chHi,function(){var m=WF_NORM_MIN;for(var i=0;i<rows.length;i++){if(!rows[i])continue;var r=rowMax(rows[i])/rowSec(i);if(r>m)m=r;}return m;});
+ }else{
  for(var y=0;y<WFHd;y++){
   var gIdx=bottom-y;
   var li=gIdx-baseIndex;
-  if(li<0||li>=rows.length)continue;
-  var rm=rowMax(rows[li]); if(rm>seenMax)seenMax=rm;
+  if(li<0||li>=rows.length||!rows[li])continue;
+  var rm=rowMax(rows[li])/rowSec(li); if(rm>seenMax)seenMax=rm;
  }
- normMax=normMax*0.7+seenMax*0.3; if(normMax<1)normMax=1;
+ normMax=normMax*0.7+seenMax*0.3; if(normMax<WF_NORM_MIN)normMax=WF_NORM_MIN;
+ }
  paintHeat(wfx,WFW,WFHd,bottom);
+ drawCbar();
  drawAxis();
  drawNuclidesWF();
  drawCursor();
@@ -662,7 +822,7 @@ function drawNuclidesWF(g,w,h){   /* #AWF-UI-5: цель/размер парам
  if(!calib||!nucAny()||!nucVis)return;   // #UI-40: nucVis — быстрый on/off, выбор не меняется
  var span=chHi-chLo; if(span<1)span=1;
  var lastIdx0=baseIndex+rows.length-1, bottom0=(viewBottom<0)?lastIdx0:viewBottom;
- var dH=Math.min(h-16,wfDataH(bottom0,baseIndex,h));   // #AWF-UI-5: маркеры и подписи — только в области данных
+ var dH=Math.min(h-16,(rows.length>0&&rows.length<h)?h:wfDataH(bottom0,baseIndex,h));   // 1.2.45: растянутые строки занимают всю высоту
  if(dH<=0)return;
  g.save();
  g.textAlign="left"; g.textBaseline="top"; g.font="9px ui-monospace,monospace";
@@ -715,12 +875,14 @@ function drawCursor(){
  curx.stroke();
  var lastIdx=baseIndex+rows.length-1;
  var bottom=(viewBottom<0)?lastIdx:viewBottom;
- var li=wfhRowAt(y,bottom,baseIndex);   // как mousemove/draw (одна формула wfhRowAt)
- var inRow=(li>=0&&li<rows.length);
+ var li=wfrRowAt(y,bottom,baseIndex,rows.length,WFHd);   // как mousemove/draw (одна формула wfrRowAt; 1.2.45: мало строк — растяжение)
+ var inRow=(li>=0&&li<rows.length&&!!rows[li]);
  var v=(inRow&&slcCursorCh<rows[li].length)?rows[li][slcCursorCh]:0;
  var ke=calib?(" / "+ch2kev(slcCursorCh).toFixed(1)+" "+t("opt.kev")):"";
  var lbl="ch "+slcCursorCh+ke+" : "+v;
- if(inRow){   // #UI-39: +номер строки и смещение «от сейчас» — паритет с полноэкранным readout
+ if(recView){   // 1.2.45: запись — имп/с канала и местное время строки
+  lbl="ch "+slcCursorCh+ke+" : "+(inRow?wfNormFmt(v/rowSec(li))+" "+t("rec.cps"):t("rec.gap"))+"   "+recRowTime(li);
+ }else if(inRow){   // #UI-39: +номер строки и смещение «от сейчас» — паритет с полноэкранным readout
   var gIdx=li+baseIndex, behind=lastIdx-gIdx; if(behind<0)behind=0;
   var agoStr=(behind<=0)?t("hud.live"):("−"+Math.floor(behind*intervalSec/60)+"m "+(behind*intervalSec%60)+"s");
   lbl+="   #"+wfhRowNo(gIdx,idxShift)+" · "+agoStr;
@@ -860,6 +1022,7 @@ function drawSlice(){
  } else {
   tail=t("slc.live_prefix")+wfhRowNo(baseIndex+li,idxShift);
  }
+ if(recView)tail=recSliceTail(liReq,liFallback,li,emptyFallback);   // 1.2.45: время строки записи вместо номера
  info.textContent=tail+"  ·  max="+mx;
  slcx.fillStyle="#6b756a"; slcx.font="10px ui-monospace,monospace"; slcx.textAlign="left";
  slcx.fillText("max "+mx,6,12);
@@ -869,6 +1032,7 @@ function drawSlice(){
 function drawAxis(g,w,h){   /* #AWF-UI-5: цель/размер параметризованы (оверлей рисует в разрешении экрана) */
  g=g||curx; w=w||WFW; h=h||WFHd;
  g.clearRect(0,0,w,h);
+ drawTimeAxis();   // 1.2.45: шкала времени — отдельная колонка #tax слева (вне записи пустая)
  g.fillStyle="rgba(0,0,0,.55)";g.fillRect(0,h-16,w,16);
  g.strokeStyle="#283024";g.fillStyle="#aeb6a8";g.font="10px ui-monospace,monospace";g.textAlign="center";
  var span=chHi-chLo;
@@ -889,12 +1053,14 @@ function drawAxis(g,w,h){   /* #AWF-UI-5: цель/размер параметр
 }
 
 function updHud(bottom,lastIdx){
+ if(recView&&recOpen){document.getElementById("hud").textContent=t("hud.rec")+" "+fmtDateTime(wfrStart(recOpen)*1000)+" · "+recOpen.step+" "+t("rec.s")+" · "+t("hud.rows")+" "+recOpen.rows+(recSpan>recOpen.step?" · "+t("hud.avg")+" "+wfrDur(recSpan):"")+"\n"+t("hud.norm")+" "+wfNormFmt(normMax)+" "+t("rec.cps")+"   "+t("hud.x")+" "+chLo+"…"+chHi;return;}
  var behind=lastIdx-bottom;
  var total=rows.length;
  var tail=(viewBottom<0)?t("hud.live"):("−"+behind);
  document.getElementById("hud").textContent=
   t("hud.rows")+" "+total+"   "+t("hud.bottom")+" #"+(bottom<0?0:bottom)+" ["+tail+"]\n"+
-  t("hud.norm")+" "+Math.round(normMax)+"   "+t("hud.x")+" "+chLo+"…"+chHi;
+  t("hud.norm")+" "+wfNormFmt(normMax)+" cps"
++"   "+t("hud.x")+" "+chLo+"…"+chHi;
 }
 
 wf.parentNode.addEventListener("mousemove",function(e){
@@ -910,7 +1076,7 @@ wf.parentNode.addEventListener("mousemove",function(e){
  var bottom=(viewBottom<0)?lastIdx:viewBottom;
  // #UI-16: Math.floor чтобы li был целым (без него slcHoverLi=3.355934... →
  // rows[3.355]=undefined → drawSlice уходил в fallback и показывал live).
- var li=wfhRowAt(y,bottom,baseIndex);
+ var li=wfrRowAt(y,bottom,baseIndex,rows.length,WFHd);   // 1.2.45: та же формула, что paintHeat/drawCursor
  var inWf=(li>=0&&li<rows.length);
  slcHoverLi=inWf?li:-1;
  slcCursorInDark=!inWf;   // курсор внутри canvas, но строки под ним нет
@@ -921,10 +1087,10 @@ wf.parentNode.addEventListener("mousemove",function(e){
 wf.parentNode.addEventListener("mouseleave",function(){slcHoverLi=-1;slcCursorCh=-1;cursorY=-1;slcCursorInDark=false;draw();});
 
 function pushRow(u16){
- rows.push(u16);rowTs.push(0);rowDur.push(0);
- if(rows.length>MAXROWS){rows.shift();rowTs.shift();rowDur.shift();baseIndex++;}
+ rows.push(u16);rowTs.push(0);rowDur.push(0);rowIv.push(intervalSec);
+ if(rows.length>MAXROWS){rows.shift();rowTs.shift();rowDur.shift();rowIv.shift();baseIndex++;}
 }
-function clearRows(){rows=[];rowTs=[];rowDur=[];baseIndex=0;idxShift=0;viewBottom=-1;normMax=64;}
+function clearRows(){rows=[];rowTs=[];rowDur=[];rowIv=[];baseIndex=0;idxShift=0;viewBottom=-1;normMax=64/WF_LOGK;}
 
 /* #PERF-3: rAF coalesce — at most one full HiDPI draw() per display frame */
 var drawDirty=false, drawRaf=0;
@@ -950,10 +1116,12 @@ async function backfill(){
   var ch=dv.getUint32(4,true), nr=dv.getUint32(8,true), first=dv.getUint32(12,true);
   intervalSec=dv.getUint32(16,true)||intervalSec;
   CH=ch; chHiClamp();
+  if(recView)return;   // 1.2.45: открыта запись с флеша — кольцо её не затирает
   clearRows(); baseIndex=first;
   var base=20;
   for(var i=0;i<nr;i++){
-   rows.push(new Uint16Array(ab.slice(base+i*ch*2, base+(i+1)*ch*2)));rowTs.push(0);rowDur.push(0);
+   rows.push(new Uint16Array(ab.slice(base+i*ch*2, base+(i+1)*ch*2)));rowTs.push(0);rowDur.push(0);rowIv.push(intervalSec);
+
   }
   lg(tfmt("log.backfill",nr,first));
   await backfillHistory(256-nr);   // 1.2.44: after reboot/OTA the ring is empty, older rows come from flash
@@ -963,70 +1131,139 @@ async function backfill(){
 
 var segListKey="";
 
+/* 1.2.45 «Одна запись»: вкладка показывает ОДНУ запись (список записей — wfrGroup), строки берутся с флеша порциями (wfrLoadSeg).
+   Строки экрана — ячейки сетки записи: имп/с * шаг, длительность строки = шаг, поэтому rowSec(li) даёт имп/с; null — разрыв. */
+var recList=[], recOpen=null, recG=null, recView=false, recFit=true, recFollow=true, recLoaded={}, recBusy=false, recGen=0, recSpan=0, recNormSlot={}, cbx=null, recEvery=1, recErr="", recRetryAt=0;
+function recKey(r){return r&&r.segs.length?r.segs[0].idx:-1;}
+async function recFetchAb(u){var hf=window.heavyFetch||fetch;if(!csrfToken)await loadCsrf();var r=await hf.call(window,u,{headers:{"X-CSRF-Token":csrfToken}});if(!r.ok)throw new Error("HTTP "+r.status);return r.arrayBuffer();}
+function recAddRows(a){for(var i=0;i<a.length;i++){var c=a[i].counts;if(c.length!==CH&&c.length>0){CH=c.length;chHiClamp();}wfrAdd(recG,a[i].end,a[i].dur,c,recEvery);}}
+function recRebuild(){
+ if(!recG)return;
+ var v=wfrView(recG,WFHd,recFit),st=recG.step;
+ rows=v.rows;rowTs=v.ts;rowDur=v.rows.map(function(){return st;});rowIv=v.rows.map(function(){return 0;});
+ baseIndex=0;idxShift=0;recSpan=v.m*recG.span;recGen++;
+ if(viewBottom>=rows.length)viewBottom=-1;
+ scheduleDraw();
+}
+/* дочитать запись: каждый сегмент с позиции recLoaded[idx] (строк файла уже пройдено) до конца, каждая recEvery-я строка.
+   Отказ (503, oom, обрыв) — запись помечена неполной (recErr, F6), повтор — segListMaybe не чаще раза в 10 с */
+async function recFill(r){
+ var got=0;
+ try{
+  for(var i=0;i<r.segs.length;i++){var e=r.segs[i],have=recLoaded[e.idx]||0;if(e.rows>have){var n=await wfrLoadSeg(recFetchAb,e.idx,have,recAddRows,recEvery);recLoaded[e.idx]=have+n*recEvery;got+=n;if(n)recRebuild();}}
+  recErr="";
+ }catch(err){recErr=String(err);recRetryAt=Date.now()+10000;lg(t("log.history_err")+err);}
+ return got;
+}
+/* открыть запись: сетка заново; длинная запись — каждая recEvery-я строка, по сети не больше WFR_LOAD_MAX строк (F5) */
+async function recOpenRec(r){
+ if(!r||r.legacy||recBusy)return;
+ recBusy=true;
+ try{
+  recOpen=r;recView=true;recG=wfrGridNew(r);recLoaded={};recEvery=wfrEvery(r.rows);recErr="";viewBottom=-1;rows=[];rowTs=[];rowDur=[];rowIv=[];
+  lg(tfmt("log.rec_open",r.notime?"—":fmtDateTime(wfrStart(r)*1000),r.rows));
+  await recFill(r);
+ }finally{recBusy=false;}
+ recRender();
+}
+/* та же запись (общий сегмент, wfrSame) выросла или прошлое чтение не удалось: дочитать только непрочитанное; прошлую запись не трогает */
+async function recTail(r){
+ if(recBusy||!recOpen||!wfrSame(r,recOpen))return;
+ recBusy=true;
+ try{recOpen=r;await recFill(r);}
+ finally{recBusy=false;}
+ recRender();
+}
+function recRowTime(li){if(li<0||li>=rowTs.length)return "";var f=recG&&recG.notime?function(s){return "+"+wfrDur(s);}:function(s){return fmtTimeOfDay(new Date(s*1000));};return f(rowTs[li]-recSpan)+"–"+f(rowTs[li]);}
+function recSliceTail(liReq,liFb,li,emptyFb){var p=function(k){return t(k).replace(/\s*#$/,"");};if(emptyFb)return p("slc.cursor_prefix")+" "+t("rec.gap")+" → "+recRowTime(liFb);if(liReq>=0)return p("slc.cursor_prefix")+" "+recRowTime(liReq);return t("rec.last")+" "+recRowTime(li);}
+/* шкала местного времени — отдельной колонкой #tax слева от водопада: подписи не на картинке, засечки у правого края колонки; шаг — не чаще 48 px экрана */
+var taxx=null;
+function drawTimeAxis(){
+ var tc=document.getElementById("tax");if(!tc)return;
+ var W=60,H=Math.round(wf.getBoundingClientRect().height)||WFHd;
+ if(!taxx)taxx=tc.getContext("2d");
+ if(tc._h!==H){tc._h=H;tc.style.height=H+"px";hidpi(tc,taxx,W,H);}
+ taxx.clearRect(0,0,W,H);
+ var n=rows.length;if(!recView||!n)return;
+ var lastIdx=baseIndex+n-1,bottom=(viewBottom<0)?lastIdx:viewBottom;
+ var rg=wfrRange(rowTs,recSpan,bottom,baseIndex,n,WFHd);if(!rg)return;
+ var k=H/WFHd,tk=wfrTicks(rg.tTop,rg.tBot,WFHd,48/k);
+ taxx.font="10px ui-monospace,monospace";taxx.textAlign="right";taxx.textBaseline="middle";
+ for(var i=0;i<tk.length;i++){
+  var y=Math.round(tk[i].y*k)+0.5;if(y<6||y>H-22)continue;
+  var s=recG&&recG.notime?"+"+wfrDur(tk[i].t):fmtTimeOfDay(new Date(tk[i].t*1000));if(tk[i].st>=60)s=s.replace(/:\d\d(?=\D*$)/,"");
+  taxx.strokeStyle="rgba(174,182,168,.6)";taxx.beginPath();taxx.moveTo(W-5,y);taxx.lineTo(W,y);taxx.stroke();
+  taxx.fillStyle="#aeb6a8";taxx.fillText(s,W-8,y);
+ }
+}
+/* цветовая шкала с числами (имп/с на канал) справа от водопада: те же cmap/норма/режим, что paintHeat */
+function drawCbar(){
+ var cb=document.getElementById("cbar");if(!cb)return;
+ var W=56,H=Math.round(wf.getBoundingClientRect().height)||WFHd;
+ if(!cbx)cbx=cb.getContext("2d");
+ if(cb._h!==H){cb._h=H;cb.style.height=H+"px";hidpi(cb,cbx,W,H);}
+ cbx.clearRect(0,0,W,H);
+ var top=16,bot=H-8,bh=bot-top,gfac=gain/40.0;
+ for(var y=0;y<bh;y++){var c=cmap(1-y/bh);cbx.fillStyle="rgb("+(c[0]|0)+","+(c[1]|0)+","+(c[2]|0)+")";cbx.fillRect(2,top+y,12,1);}
+ cbx.fillStyle="#aeb6a8";cbx.font="10px ui-monospace,monospace";cbx.textAlign="left";cbx.textBaseline="middle";
+ cbx.fillText(t("rec.cps"),2,7);
+ for(var k=0;k<=4;k++){var tt=k/4,y2=Math.round(bot-tt*bh);cbx.fillRect(14,y2,3,1);cbx.fillText(wfNormFmt(wfBrightInv(tt,gfac,normMax,scaleMode)),19,y2);}
+}
 async function loadSegList(){
   var box=document.getElementById("segList"); if(!box)return;
   var a;
-  try{
-    var r=await fetch("/api/waterfall/segments");
-    a=await r.json();
-  }catch(_e){
-    box.textContent=t("seglist.err"); return;
-  }
-  // sort a copy by idx descending
-  a=a.slice().sort(function(x,y){return y.idx-x.idx;});
-  if(!a.length){ box.textContent=t("seglist.empty"); return; }
-  // build table via DOM methods only
-  var table=document.createElement("table");
-  table.className="seglist";
-  var thead=document.createElement("thead");
-  var htr=document.createElement("tr");
-  [t("seglist.start"),t("seglist.rows"),t("seglist.size"),t("seglist.state"),""]
-    .forEach(function(txt){
-      var th=document.createElement("th");
-      th.textContent=txt;
-      htr.appendChild(th);
-    });
-  thead.appendChild(htr);
-  table.appendChild(thead);
-  var tbody=document.createElement("tbody");
-  // forEach captures e per iteration for the download button closure
-  a.forEach(function(e){
-    var tr=document.createElement("tr");
-    var c1=document.createElement("td");
-    c1.textContent=e.started_at?new Date(e.started_at*1000).toLocaleString():"\u2014";
-    tr.appendChild(c1);
-    var c2=document.createElement("td");
-    c2.textContent=String(e.rows);
-    tr.appendChild(c2);
-    var c3=document.createElement("td");
-    c3.textContent=(e.bytes/1024).toFixed(1)+" "+t("seglist.kb");
-    tr.appendChild(c3);
-    var c4=document.createElement("td");
-    c4.textContent=!e.finalized?t("seglist.open"):(e.clean===false?t("seglist.damaged"):t("seglist.closed"));
-    tr.appendChild(c4);
-    var c5=document.createElement("td");
-    if(e.finalized){
-      var btn=document.createElement("button");
-      btn.className="btn sm";
-      btn.textContent=t("seglist.dl");
-      btn.onclick=function(){
-        window.heavyDownload(
-          "/api/waterfall/segment?name="+encodeURIComponent(e.name),
-          e.name
-        ).catch(function(err){ lg(String(err)); });
-      };
-      c5.appendChild(btn);
-    }
-    tr.appendChild(c5);
-    tbody.appendChild(tr);
-  });
-  table.appendChild(tbody);
-  box.textContent="";
-  box.appendChild(table);
+  try{var r=await fetch("/api/waterfall/segments");a=await r.json();}catch(_e){box.textContent=t("seglist.err");return;}
+  recList=wfrGroup(a);
+  var cur=recList.length?recList[recList.length-1]:null,same=null;
+  if(recOpen)for(var i=0;i<recList.length;i++)if(wfrSame(recList[i],recOpen)){same=recList[i];break;}
+  if(cur&&!cur.legacy&&(!recOpen||(recFollow&&same!==cur))){recFollow=true;recOpenRec(cur);}
+  else if(same)recTail(same);
+  recRender();
 }
-
+/* дата кратко: «дд.мм чч:мм» (местное время) */
+function recShortDate(s){var d=new Date(s*1000),p=function(n){return(n<10?"0":"")+n;};return p(d.getDate())+"."+p(d.getMonth()+1)+" "+p(d.getHours())+":"+p(d.getMinutes());}
+/* размер: КБ до 1 МБ, дальше МБ */
+function recSize(b){b=b||0;return b<1048576?(b/1024).toFixed(b<10240?1:0)+" "+t("seglist.kb"):(b/1048576).toFixed(1)+" "+t("rec.mb");}
+function recEl(tag,cls,txt){var x=document.createElement(tag);if(cls)x.className=cls;if(txt!=null)x.textContent=txt;return x;}
+var recFilesOpen={};   // раскрытые «файлы» по ключу записи: список перерисовывается на каждой строке
+/* список записей — таблица: начало, длительность, шаг, строки, размер, состояние (бейдж), действия; «файлы» раскрываются вложенными строками со «скачать» */
+function recRender(){
+ var box=document.getElementById("segList");if(!box)return;
+ var bl=document.getElementById("bRecLive");if(bl)bl.hidden=wfrIsLive(recList,recOpen);   // «к текущей записи» — только когда показана прошлая запись
+ if(!recList.length){box.textContent=t("seglist.empty");return;}
+ var wrap=recEl("div","rec-wrap"),table=recEl("table","rec-table"),thead=recEl("thead"),htr=recEl("tr"),tb=recEl("tbody"),last=recList[recList.length-1];
+ [[t("rec.start"),null],[t("rec.dur"),"num"],[t("rec.step"),"num"],[t("seglist.rows"),"num"],[t("seglist.size"),"num"],[t("seglist.state"),null],["",null]].forEach(function(h){htr.appendChild(recEl("th",h[1],h[0]));});
+ thead.appendChild(htr);table.appendChild(thead);
+ recList.slice().reverse().forEach(function(r){
+  var on=wfrSame(r,recOpen),k=recKey(r),tr=recEl("tr","rec-row"+(on?" on":""));
+  [[r.legacy||r.notime?"—":recShortDate(wfrStart(r)),"rc-start"],[r.legacy?"—":wfrDur(r.notime?r.rows*r.step:r.t_last-wfrStart(r)),"num"],[r.legacy?"—":r.step+" "+t("rec.s"),"num"],[String(r.rows),"num"],[recSize(r.bytes),"num"]].forEach(function(c){tr.appendChild(recEl("td",c[1],c[0]));});
+  var st=recEl("td");st.appendChild(recEl("span","badge "+(r.running?"run":"done"),r.running?t("rec.running"):t("rec.done")));tr.appendChild(st);
+  var act=recEl("td","rc-act");
+  if(!r.legacy){if(on)act.appendChild(recEl("span","badge on",t("rec.shown")));else{var b=recEl("button","btn xs",t("rec.open"));b.onclick=function(){recFollow=(r===last);recOpenRec(r);};act.appendChild(b);}}
+  var fb=recEl("button","btn xs link",tfmt("rec.files",r.segs.length)+(recFilesOpen[k]?" ▾":" ▸"));fb.setAttribute("aria-expanded",recFilesOpen[k]?"true":"false");fb.onclick=function(){recFilesOpen[k]=!recFilesOpen[k];recRender();};act.appendChild(fb);
+  tr.appendChild(act);tb.appendChild(tr);
+  if(recFilesOpen[k])r.segs.forEach(function(e){
+   var fr=recEl("tr","rec-file"+(on?" on":"")),nm=recEl("td","rc-fname",e.name);nm.colSpan=3;fr.appendChild(nm);
+   fr.appendChild(recEl("td","num",String(e.rows)));fr.appendChild(recEl("td","num",recSize(e.bytes)));
+   var fa=recEl("td","rc-act");fa.colSpan=2;
+   if(e.finalized){var bd=recEl("button","btn xs",t("seglist.dl"));bd.onclick=function(){window.heavyDownload("/api/waterfall/segment?name="+encodeURIComponent(e.name),e.name).catch(function(err){lg(String(err));});};fa.appendChild(bd);}
+   else fa.appendChild(recEl("span","rc-dim",t("seglist.open")));
+   fr.appendChild(fa);tb.appendChild(fr);
+  });
+ });
+ table.appendChild(tb);wrap.appendChild(table);box.textContent="";
+ var miss=recOpen?wfrMissing(recOpen,recLoaded):0,note=[];
+ if(recOpen&&!recBusy&&(recErr||miss>0))note.push(tfmt("rec.partial",miss)+(recErr?" ("+recErr+")":""));
+ if(recOpen&&recEvery>1)note.push(tfmt("rec.thin",recEvery));
+ if(recG&&recG.lost)note.push(tfmt("rec.lost",recG.lost));
+ if(note.length){var nd=document.createElement("div");nd.className="recnote";nd.textContent=note.join(" · ");box.appendChild(nd);}
+ box.appendChild(wrap);
+}
+document.getElementById("bRecLive").onclick=function(){var cur=recList.length?recList[recList.length-1]:null;if(cur&&!cur.legacy){recFollow=true;recOpenRec(cur);}};
+document.getElementById("bRecFit").onclick=function(){recFit=!recFit;viewBottom=-1;recRebuild();};
 function segListMaybe(s){
   var k=(s.total_rows||0)+"/"+(s.flash_rows||0)+"/"+(s.seg_count||0);
+  if(k===segListKey&&recOpen&&!recBusy&&Date.now()>recRetryAt&&(recErr||wfrMissing(recOpen,recLoaded)>0)){ recRetryAt=Date.now()+10000; loadSegList(); return; }   // F6: недочитанная запись — повтор не чаще раза в 10 с
   if(k!==segListKey){ segListKey=k; loadSegList(); }
 }
 
@@ -1037,6 +1274,7 @@ async function backfillHistory(want){
     if(!csrfToken)await loadCsrf();
     var r=await hf.call(window,"/api/waterfall/history?rows="+want,{headers:{"X-CSRF-Token":csrfToken}});
     if(!r.ok)return 0;
+    if(recView)return 0;   // 1.2.45: открыта запись — история кольца не нужна
     var ab=await r.arrayBuffer();
     if(ab.byteLength<12)return 0;
     var dv=new DataView(ab);
@@ -1062,6 +1300,7 @@ async function backfillHistory(want){
     rows=hr.concat(rows);
     rowTs=ht.concat(rowTs);
     rowDur=hd.concat(rowDur);
+    rowIv=hd.map(function(){return 0;}).concat(rowIv);   // 1.2.45: flash rows carry their own duration
     var pp=wfhPrepend(baseIndex,hr.length);baseIndex=pp.b;idxShift+=pp.shift;if(viewBottom>=0)viewBottom+=pp.shift;// P2-2: indices stay >=0; F2: shown number/time subtract idxShift
     lg(tfmt("log.history",hr.length));
     scheduleDraw();
@@ -1084,7 +1323,7 @@ function connectWS(){
   }
   var u16=new Uint16Array(ev.data);
   if(u16.length!==CH&&u16.length>0)CH=u16.length;
-  pushRow(u16);
+  if(!recView)pushRow(u16);   // 1.2.45: в записи строки приходят с флеша (recTail), сюда не дублируются
   if(dskWritable){
    var dbuf=new Uint8Array(ev.data), dpos=dskDataPos;
    dskDataPos+=dbuf.byteLength; dskRows++; dskBytes+=dbuf.byteLength;
@@ -1463,7 +1702,8 @@ async function saveOffload(){
 
 document.getElementById("bStart").onclick=async function(){var r=await postJson("/api/waterfall/start");if(!r.ok)lg("start: HTTP "+r.status);refreshStatus();};
 document.getElementById("bStop").onclick=async function(){var r=await postJson("/api/waterfall/stop");if(!r.ok)lg("stop: HTTP "+r.status);refreshStatus();};
-function wfClearDone(){clearRows();draw();refreshStatus();lg(t("log.cleared"));}
+function wfClearDone(){recOpen=null;recG=null;recView=false;recFollow=true;recList=[];recLoaded={};clearRows();
+draw();refreshStatus();lg(t("log.cleared"));}
 document.getElementById("bClear").onclick=async function(){
  if(!confirm(t("confirm.clear")))return;
  var r=await(await postJson("/api/waterfall/clear")).json().catch(function(){return{ok:false,err:"busy"};});
@@ -1882,7 +2122,7 @@ window.openZoomOverlay=function(sourcesFn,opts){
    onCursor:function(fx,fy){
     var lastIdx=baseIndex+rows.length-1;
     var bottom=(viewBottom<0)?lastIdx:viewBottom;
-    var li=(bottom-Math.floor(fy*ovH))-baseIndex;
+    var li=wfrRowAt(fy*ovH,bottom,baseIndex,rows.length,ovH);   // 1.2.45: та же формула, что paintHeat оверлея
     var span=chHi-chLo; if(span<1)span=1;
     slcCursorCh=chLo+Math.floor(fx*span);
     if(li>=0&&li<rows.length){slcHoverLi=li;slcCursorInDark=false;}
@@ -1894,14 +2134,15 @@ window.openZoomOverlay=function(sourcesFn,opts){
     if(fx<0||fx>1||fy<0||fy>1||!rows.length)return null;
     var lastIdx=baseIndex+rows.length-1;
     var bottom=(viewBottom<0)?lastIdx:viewBottom;
-    var gIdx=bottom-Math.floor(fy*ovH);
-    var li=gIdx-baseIndex;
+    var li=wfrRowAt(fy*ovH,bottom,baseIndex,rows.length,ovH), gIdx=li+baseIndex;
     if(li<0||li>=rows.length)return null;
     var span=chHi-chLo; if(span<1)span=1;
     var c=chLo+Math.floor(fx*span);
     var row=rows[li];
+    if(!row)return t("rec.gap");
     var cnt=(c<row.length)?row[c]:0;
-    var rt=rowTs[li]||0, rd=rowDur[li]||intervalSec;
+    var rt=rowTs[li]||0, rd=rowSec(li);
+
     var cps=(rd>0)?(cnt/rd):0;
     var eStr=calib?(ch2kev(c).toFixed(1)+" "+t("opt.kev")):("ch "+c);
     var tStr;

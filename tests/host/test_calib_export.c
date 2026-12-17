@@ -279,8 +279,8 @@ void calib_export_sites_suite(void) {
     check_fn("../../main/web_waterfall.c", "h_export_n42");
 
     /* Проверка функций в spectrogram.c */
-    check_fn("../../main/spectrogram.c", "seg_header_build");
-    check_fn("../../main/spectrogram.c", "seg_op_header");
+    check_fn("../../main/spectrogram.c", "seg_cal_n");      /* ASWF 7 (0b511a3): calibration order written into the header */
+    check_fn("../../main/spectrogram.c", "seg_open_new");   /* ASWF 7: has_cal of the open segment (was seg_header_build/seg_op_header in v6) */
 
     /* Самодиагностика сканера */
     static const char *T = 

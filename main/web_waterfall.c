@@ -27,6 +27,8 @@
 #include <stdint.h>   // F1: intptr_t в choke point reg()/wf_activity_trampoline
 #include <assert.h>   // N4: рантайм-защёлка на переполнение таблицы трамплина
 #include <unistd.h>      // close() для web_waterfall_on_close()
+#include "wf_seg_info.h"   // 1.2.45: конец/длительность строки — одно правило с листингом
+#include "wf_seg_list.h"   // 1.2.45: строка листинга /segments
 #include <dirent.h>      // #REC-11-A1: листинг /storage/wf для /segments
 #include <sys/stat.h>    // #REC-11-A1: размер файла сегмента (stat)
 
@@ -483,12 +485,9 @@ static bool hist_emit(void *ctx, const wf_v7_record_t *rec, const uint16_t *row)
 
     /* Build 16-byte little-endian record header */
     uint8_t h[16];
-    uint32_t end_sec = (rec->end_ticks == INT64_MIN || rec->end_ticks < 0)
-                       ? 0u
-                       : (uint32_t)(rec->end_ticks / 10000000LL);
-    uint32_t dur_sec = (rec->duration_us > (uint64_t)UINT32_MAX * 1000000ULL)
-                       ? UINT32_MAX
-                       : (uint32_t)(rec->duration_us / 1000000ULL);
+    uint32_t end_sec = wf_seg_end_sec(rec->end_ticks);   /* 1.2.45: the same rule as the record list */
+    uint32_t dur_sec = wf_seg_dur_sec(rec->duration_us);
+
     uint32_t session = rec->session;
     uint32_t seq     = rec->seq;
     memcpy(&h[0],  &end_sec, 4);
@@ -522,7 +521,9 @@ static esp_err_t h_history(httpd_req_t *req) {
 
     /* 2. Parse "rows" query param; default 256, clamp 1..256 */
     uint32_t want = 256;
-    char qs[32];
+    bool seg_mode = false;          /* 1.2.45: ?seg=<idx>&skip=<k>: rows of ONE segment (record view) */
+    uint32_t seg_idx = 0, seg_skip = 0, seg_every = 1;   /* every=<n>: every n-th row (audit F5) */
+    char qs[64];
     if (httpd_req_get_url_query_str(req, qs, sizeof(qs)) == ESP_OK) {
         char qv[12];
         if (httpd_query_key_value(qs, "rows", qv, sizeof(qv)) == ESP_OK) {
@@ -530,8 +531,15 @@ static esp_err_t h_history(httpd_req_t *req) {
             if (want < 1)   want = 1;
             if (want > 256) want = 256;
         }
+        if (httpd_query_key_value(qs, "seg", qv, sizeof(qv)) == ESP_OK) {
+            seg_mode = true;
+            seg_idx = strtoul(qv, NULL, 10);
+        }
+        if (httpd_query_key_value(qs, "skip", qv, sizeof(qv)) == ESP_OK)
+            seg_skip = strtoul(qv, NULL, 10);
+        if (httpd_query_key_value(qs, "every", qv, sizeof(qv)) == ESP_OK)
+            seg_every = strtoul(qv, NULL, 10);
     }
-
     /* 3. "rows" is already the flash-row count the page still needs (it asks 256 minus
      * the rows /window gave it); ring rows are excluded below by skip_ring, so they are
      * not subtracted here a second time (release gate P2-1). */
@@ -621,7 +629,13 @@ static esp_err_t h_history(httpd_req_t *req) {
 
     /* 9. Stream records (skip entirely if nothing to read) */
     if (want > 0) {
-        wf_hist_run(&q, segs, (uint32_t)n, NULL);
+        if (seg_mode) {
+            q.skip_ring = false;   /* a record shows every row of its segments, ring rows included */
+            wf_hist_seg(&q, seg_idx, seg_skip, seg_every);
+        } else {
+            wf_hist_run(&q, segs, (uint32_t)n, NULL);
+        }
+
     }
 
     /* 10. Cleanup and terminate chunked response */
@@ -1050,40 +1064,12 @@ static esp_err_t h_segments(httpd_req_t *req)
 
     httpd_resp_send_chunk(req, "[", 1);
     for (int i = 0; i < nreg; i++) {
-        /* bytes выводится из rows обратной формулой (та же геометрия, что у читателя
-           файла). Раньше бралось из stat(), но ради одного поля возвращать обход
-           каталога бессмысленно: размер однозначно определяется числом строк. */
-        /* #FW-61: bytes — фактический размер из реестра (stat), а не формула по числу
-           строк: у сегментов старых версий формата другой stride и нет baseline-секции,
-           и вычисленное значение расходилось с файлом — приёмник отвергал такой сегмент
-           каждый проход, пока кольцо его не стирало. */
-        long rows  = (long)reg[i].rows;
-        long bytes = (long)reg[i].bytes;
-        uint32_t idx = reg[i].idx;
-        bool finalized = reg[i].finalized;
+        /* #FW-61: bytes — фактический размер из реестра (stat), а не формула по числу строк.
+           Формат строки — wf_seg_list.h (1.2.45: + session, first_seq, t_first, t_last, step). */
+        char line[WF_SEG_LIST_LINE];
+        int n = wf_seg_list_line(line, sizeof line, &reg[i], i == 0);
+        if (n < 0) { free(reg); return ESP_FAIL; }
 
-        char seq_s[16], sat_s[24];
-        if (reg[i].seg_seq) snprintf(seq_s, sizeof(seq_s), "%" PRIu32, reg[i].seg_seq);
-        else                snprintf(seq_s, sizeof(seq_s), "null");
-        if (reg[i].started_at) snprintf(sat_s, sizeof(sat_s), "%lld", (long long)reg[i].started_at);
-        else                   snprintf(sat_s, sizeof(sat_s), "null");
-
-        const char *clean_s = reg[i].clean == 1 ? "true" : reg[i].clean == 2 ? "false" : "null";
-        char fe_s[8];
-        if (reg[i].clean) snprintf(fe_s, sizeof(fe_s), "%u", (unsigned)reg[i].fin_err);
-        else              snprintf(fe_s, sizeof(fe_s), "null");
-        char line[288];
-        int n = snprintf(line, sizeof(line),
-                        "%s{\"name\":\"seg_%05" PRIu32 ".aswf\",\"idx\":%" PRIu32 ","
-                        "\"bytes\":%ld,\"rows\":%ld,\"finalized\":%s,"
-                        "\"seg_seq\":%s,\"started_at\":%s,\"clean\":%s,\"fin_err\":%s,\"format\":%u}",
-                        i ? "," : "", idx, idx, bytes, rows,
-                        finalized ? "true" : "false", seq_s, sat_s, clean_s, fe_s,
-                        reg[i].format == 7 ? 7u : 6u);
-        /* snprintf возвращает ЖЕЛАЕМУЮ длину: без этого зажима при усечении в сеть ушло бы
-           больше байт, чем есть в буфере (чтение за его границей). Сейчас максимум ~157 Б
-           при предельных значениях, но буфер уменьшен с 512 до 256 — запас сократился. */
-        if (n < 0 || n >= (int)sizeof(line)) { free(reg); return ESP_FAIL; }
         if (httpd_resp_send_chunk(req, line, n) != ESP_OK) { free(reg); return ESP_FAIL; }
     }
     free(reg);

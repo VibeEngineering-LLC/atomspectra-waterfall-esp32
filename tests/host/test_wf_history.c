@@ -240,6 +240,31 @@ int main(int argc, char **argv){
         printf("clear: rows=0\n");
     }
 
+    /* ---- step 8 (1.2.45, audit F4/F5): one segment, resume point, every n-th row ---- */
+    {
+        CHECK(system("rm -rf h2 && mkdir h2") == 0);
+        copy_file(src5, "h2/seg_03305.aswf");
+        static uint16_t sbuf2[CH];
+        wf_hist_req_t q;
+        memset(&q, 0, sizeof q);
+        q.dir = "h2"; q.channels = CH; q.buf = sbuf2; q.emit = collect;
+        wf_hist_resume_t *rs = wf_hist_resume();
+        rs->ok = false;
+        q.want = 4; g_cnt = 0;
+        CHECK(wf_hist_seg(&q, 3305, 0, 1) == 4);
+        uint32_t w0 = rs->walked;
+        q.want = 256;
+        CHECK(wf_hist_seg(&q, 3305, 4, 1) == 7);
+        CHECK(rs->walked - w0 == 7);              /* resumed at row 4: rows 0..3 are not walked again */
+        CHECK(g_cnt == 11);
+        for (uint32_t i = 0; i < 11; i++)
+            CHECK(memcmp(g_out + i * CH, ref + i * CH, (size_t)CH * 2) == 0 && g_rec[i].seq == refrec[i].seq);
+        g_cnt = 0;
+        CHECK(wf_hist_seg(&q, 3305, 1, 3) == 4);  /* rows 1, 4, 7, 10 */
+        for (uint32_t i = 0; i < 4; i++)
+            CHECK(g_rec[i].seq == refrec[1 + 3 * i].seq && memcmp(g_out + i * CH, ref + (1 + 3 * i) * CH, (size_t)CH * 2) == 0);
+        printf("seg: resume and every: ok\n");
+    }
     printf("PASS history\n");
     free(ref); free(json); free(g_out);
     return 0;

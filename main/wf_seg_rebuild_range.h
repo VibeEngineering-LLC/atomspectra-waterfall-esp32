@@ -1,6 +1,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #include "spectrogram.h"   /* wf_seg_reg_t */
 
 typedef struct { uint32_t idx, g0, g1; } wf_seg_range_snap_t;
@@ -59,6 +60,13 @@ static inline void wf_seg_rebuild_entry(wf_seg_reg_t *e, uint32_t idx, uint32_t 
     e->bytes = bytes ? bytes : default_bytes;
     e->g0 = 0;
     e->g1 = 0;
+    e->session = 0;      /* audit F2: no record info of the slot's previous segment; the caller */
+    e->first_seq = 0;    /* sets it from the file (reg_set_info) */
+    e->t_first = 0;
+    e->t_last = 0;
+    e->step = 0;
+    e->rid_ok = 0;       /* record_id: the caller sets it from the file header (reg_set_rid) */
+    memset(e->record_id, 0, sizeof e->record_id);
     e->finalized = true;
     e->valid = true;
     if (had_range) {

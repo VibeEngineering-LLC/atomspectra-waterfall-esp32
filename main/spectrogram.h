@@ -240,6 +240,7 @@ int spectrogram_seg_delete_async(uint32_t idx);
 // Не считать «по максимальному размеру сегмента»: первая редакция так получила 24 —
 // в девять раз меньше факта, реестр молча терял бы большую часть листинга.
 // Не забывать вычесть резерв и учесть блочность: без них выходит 254 (завышение на 16 %).
+// 1.2.45: + поля записи (session, first_seq, t_first, t_last, step) — 64 Б; + rid_ok, record_id[16] — 80 Б, 256×80 = 20 КБ; реестр — в PSRAM.
 #define WF_SEG_REG_MAX 256
 typedef struct {
     int64_t  started_at;
@@ -264,6 +265,11 @@ typedef struct {
     uint8_t  format;     //7 ASW7; older segments retain their original format
     uint8_t  clean;      // ASWF v6: WF6_CLEAN_* (0 null, 1 true, 2 false)
     uint8_t  fin_err;    // маска ошибок финализации (имеет смысл при clean != null)
+    uint8_t  rid_ok;     // 1.2.45: record_id прочитан из шапки ASWF 7 (иначе в списке null)
+    // 1.2.45: запись (wf_seg_info.h): сессия и seq первой строки, конец первой и последней строки (unix с), шаг (с)
+    uint32_t session, first_seq, t_first, t_last, step;
+    uint8_t  record_id[16];   // 1.2.45: случайный id сегмента из шапки (wf_seg_rid.h)
+
 } wf_seg_reg_t;
 int spectrogram_seg_registry_snapshot(wf_seg_reg_t *out, int cap);
 

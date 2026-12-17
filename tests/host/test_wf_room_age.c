@@ -72,7 +72,9 @@ U static void nvs_close(nvs_handle_t h)
 
 /* ---------- shared state ---------- */
 U static wf_status_t s_status;
-U static wf_seg_reg_t s_seg_reg[WF_REG_CAP];
+U static wf_seg_reg_t s_seg_reg_arr[WF_REG_CAP];
+U static wf_seg_reg_t *s_seg_reg = s_seg_reg_arr;
+U static uint32_t disk_n, disk_first;   /* audit F3: segment files on disk while the registry is missing */
 U static FILE *s_seg_fp;
 U static uint32_t s_seg_cur = UINT32_MAX;
 U static uint32_t s_seg_rows;
@@ -164,6 +166,7 @@ int esp_littlefs_info(const char *label, size_t *total, size_t *used)
 /* ---------- registry helpers ---------- */
 U static int reg_free_slot(void)
 {
+    if (!s_seg_reg) return -1;
     for (int i = 0; i < WF_REG_CAP; i++)
         if (!s_seg_reg[i].valid) return i;
     return -1;
@@ -171,11 +174,11 @@ U static int reg_free_slot(void)
 
 U static int reg_find(uint32_t idx)
 {
+    if (!s_seg_reg) return -1;
     for (int i = 0; i < WF_REG_CAP; i++)
         if (s_seg_reg[i].valid && s_seg_reg[i].idx == idx) return i;
     return -1;
 }
-
 U static void reg_remove(uint32_t idx)
 {
     int k = reg_find(idx);
@@ -186,6 +189,7 @@ U static void reg_remove(uint32_t idx)
 U static uint32_t seg_oldest_completed(bool skip_zombie)
 {
     (void)skip_zombie;
+    if (!s_seg_reg) return disk_n ? disk_first : UINT32_MAX;   /* the firmware walks the disk, not the registry */
     uint32_t best = UINT32_MAX;
     for (int i = 0; i < WF_REG_CAP; i++) {
         if (s_seg_reg[i].valid && s_seg_reg[i].finalized &&
@@ -212,6 +216,10 @@ U static bool quiet_unlink_path(const char *p)
 {
     int idx = atoi(p + 4);   /* skip "seg_" */
     n_unlink++;
+    if (!s_seg_reg) {
+        if (disk_n) { disk_n--; disk_first++; if (unlink_frees && fs_used >= 1048576u) fs_used -= 1048576u; }
+        return true;
+    }
     if (unlink_frees) {
         int k = reg_find((uint32_t)idx);
         if (k >= 0) {
@@ -276,6 +284,9 @@ U static int   seg_cal_n(const void *s) { (void)s; return 0; }
 #define reg_update_open(...)      ((void)0)
 #define seg_reg_close_dropped(...) ((void)0)
 #define aswf7_abort(...)          ((void)0)
+#define reg_set_info(...)         ((void)0)   /* 1.2.45: record info of the open segment */
+#include "wf_seg_info.h"
+U static wf_seg_info_t s_seg_info;
 
 /* ---------- pull in the real firmware functions ---------- */
 #include "fn_wf_room.inc"
@@ -286,7 +297,10 @@ static int g_fail;
 
 static void setup(int nseg, uint32_t seg_bytes)
 {
-    memset(s_seg_reg, 0, sizeof(s_seg_reg));
+    s_seg_reg = s_seg_reg_arr;
+    memset(s_seg_reg_arr, 0, sizeof(s_seg_reg_arr));
+    disk_n = 0;
+    disk_first = 0;
     memset(&s_status, 0, sizeof(s_status));
     info_mode = 0;
     info_fail_after = 0;
@@ -527,6 +541,32 @@ static void case_q(uint32_t step, int64_t limit_sec)
 }
 
 /* ---------- main ---------- */
+/* second pass F-B: without a registry the writer stores nothing and says so: a write error per row */
+static void case_s(void)
+{
+    printf("case s\n");
+    setup(3, 1000000);
+    s_seg_reg = NULL;
+    disk_n = 3;
+    uint32_t e0 = s_status.write_errors;
+    CHECK(!row());
+    CHECK(!row());
+    CHECK(s_status.write_errors == e0 + 2);
+    CHECK(n_unlink == 0 && disk_n == 3);
+    s_seg_reg = s_seg_reg_arr;
+}
+/* audit F3: the registry is missing (its allocation failed): make_room deletes nothing */
+static void case_r(void)
+{
+    printf("case r\n");
+    setup(11, 1048576);
+    s_seg_reg = NULL;
+    disk_n = 11;
+    make_room(NEED);
+    CHECK(n_unlink == 0);
+    CHECK(disk_n == 11);
+    s_seg_reg = s_seg_reg_arr;
+}
 int main(void)
 {
     case_q(5, 3600);
@@ -549,6 +589,8 @@ int main(void)
     case_o();
     case_p();
 
+    case_s();
+    case_r();
     if (g_fail == 0) {
         printf("ALL PASSED\n");
         return 0;

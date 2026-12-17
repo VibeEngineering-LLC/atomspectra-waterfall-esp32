@@ -4,7 +4,7 @@
 # Проверка исходника (сборка firmware на хосте невозможна). Мутации (#SA-3): mutate_ota_install_task.sh.
 set -u; cd "$(dirname "$0")"
 C=${OIT_C:-../../main/ota_github_client.c}; W=${OIT_W:-../../main/web_server.c}; RC=0
-fn() { awk -v n="$1" 'index($0,n"(")&&/^[a-z].*\)$/{p=1} p{print} p&&/^}/{exit}' "$C"; }
+fn() { awk -v n="$1" '{sub(/\r$/,"")} index($0,n"(")&&/^[a-z].*\)$/{p=1} p{print} p&&/^}/{exit}' "$C"; }
 chk() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; RC=1; fi; }
 START=$(fn 'esp_err_t ota_gh_install_start'); INIT=$(fn 'void ota_gh_client_init')
 chk start_found           '[ -n "$START" ] && [ -n "$INIT" ]'

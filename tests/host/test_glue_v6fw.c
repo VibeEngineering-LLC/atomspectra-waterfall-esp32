@@ -182,6 +182,8 @@ static int   g_fin_calls  = 0;
 static int   g_fw_calls   = 0;
 static int   g_open_calls = 0;
 static bool  g_fin_ok     = true;
+static bool  g_fin_keeps_fp = false;   /* true: v6-style refusal that keeps the file open */
+
 static bool  g_open_ok    = true;
 static int64_t g_now_us   = 0;
 
@@ -219,7 +221,8 @@ static int             s_dose_curve_n = 0;
 static SemaphoreHandle_t s_lock    = NULL;
 static SemaphoreHandle_t s_fs_lock = NULL;
 static SemaphoreHandle_t s_fs_sig  = NULL;
-static wf_seg_reg_t    s_seg_reg[WF_REG_CAP];
+static wf_seg_reg_t    s_seg_reg_arr[WF_REG_CAP];
+static wf_seg_reg_t   *s_seg_reg = s_seg_reg_arr;   // pointer as in the firmware (F-B guard tests it)
 static uint32_t        s_fs_flushed = 0;
 static uint32_t        s_prev[WF_CHANNELS];
 static uint32_t        s_prev_total = 0;
@@ -243,7 +246,16 @@ static void wait_flash_quiet(void) {}
 static bool seg_finalize(void)
 {
     g_fin_calls++;
-    if (!g_fin_ok) return false;
+    if (!g_fin_ok) {
+        if (g_fin_keeps_fp) return false;   /* v6-style refusal: the file stays open (start's abandon branch) */
+        /* ASWF 7: aswf7_close/aswf7_abort always drop the file, even when the closure fails */
+        if (s_seg_fp) { fclose(s_seg_fp); s_seg_fp = NULL; }
+        s_seg_rows = 0;
+        s_seg_cur  = 0xFFFFFFFFu;
+        s_seg_prep_done = false;
+        return false;
+    }
+
     if (s_seg_fp) { fclose(s_seg_fp); s_seg_fp = NULL; }
     s_seg_rows = 0;
     s_seg_cur  = 0xFFFFFFFFu;
@@ -263,7 +275,7 @@ static void seg_reg_close_dropped(uint32_t seq, uint32_t rows)
 { (void)seq;(void)rows; }
 
 static void reg_clear_ranges(void)
-{ memset(s_seg_reg, 0, sizeof(s_seg_reg)); }
+{ memset(s_seg_reg_arr, 0, sizeof(s_seg_reg_arr)); }
 
 static int reg_snapshot_locked(wf_seg_reg_t *out, int cap)
 { (void)out;(void)cap; return 0; }
@@ -360,6 +372,40 @@ bool spectrum_get_snapshot_wf(spectrum_data_t *sp, uint32_t *resync)
 }
 static bool wf_base_zero(void) { return true; }
 
+/* ── 11b. ASWF 7 writer (1.2.42, commit 0b511a3): segment rows go through wf_v7_append_sync,
+   not fwrite_quiet_slices. The writer API is stubbed: g_fw_calls counts appended rows and
+   g_last_row keeps the last appended row (session/seq/time/duration). seg_cal_n is the real
+   function (extracted into fn_spectrogram.inc). ──────────────────── */
+#include "wf_room_plan.h"   /* wf_seg_max_age_us (F14) */
+#include "calib_autoread.h" /* calib_order_in_range, used by seg_cal_n */
+#include "wf_v7_store.h"
+static uint8_t      *s_g64 = NULL;   /* NULL: RAW16 payload (code 2), no G64 packing */
+static int64_t       s_seg_opened_us = 0;
+static aswf7_writer  s_v7;
+static int           s_seg_cal_n = 0;
+static char          s_seg_serial[sizeof(((spectrum_data_t *)0)->serial_number)];
+static uint64_t      s_write_samples = 0, s_write_us_total = 0;
+uint64_t wf_v7_append_us, wf_v7_sync_us;
+static aswf7_row     g_last_row;
+static int           g_append_rc = 0;
+uint32_t wf_v7_pack_row(const uint16_t *v, uint32_t n, uint8_t *out, size_t cap, uint8_t *code)
+{ (void)v; (void)n; (void)out; (void)cap; (void)code; return 0; }
+bool wf_v7_rotate_before(const aswf7_writer *w, uint32_t payload_len, uint64_t limit)
+{ (void)w; (void)payload_len; (void)limit; return false; }
+int wf_v7_append_sync(aswf7_writer *w, const aswf7_row *row, uint8_t *work, size_t cap)
+{
+    (void)w; (void)work; (void)cap;
+    g_fw_calls++;
+    g_last_row = *row;
+    g_last_pack_fp = s_seg_fp;
+    return g_append_rc;
+}
+void aswf7_abort(aswf7_writer *w) { (void)w; }
+/* 1.2.45: record info of the open segment (session/seq/time/step for the record list) */
+#include "wf_seg_info.h"
+static wf_seg_info_t s_seg_info;
+static wf_seg_info_t g_last_info;
+static void reg_set_info(uint32_t idx, const wf_seg_info_t *in) { (void)idx; g_last_info = *in; }
 /* ── 12. Включение настоящего wf_v6_fw.inc ─────────────────────────── */
 #include "../../main/wf_v6_fw.inc"
 
@@ -399,6 +445,8 @@ static void reset_env(void)
     g_fw_calls  = 0;
     g_open_calls = 0;
     g_fin_ok = true;
+    g_fin_keeps_fp = false;
+
     g_open_ok = true;
 
     memset(&s_v6, 0, sizeof(s_v6));
@@ -432,7 +480,7 @@ static void reset_env(void)
     s_lock = NULL;
     s_fs_lock = NULL;
     s_fs_sig = NULL;
-    memset(s_seg_reg, 0, sizeof(s_seg_reg));
+    memset(s_seg_reg_arr, 0, sizeof(s_seg_reg_arr));
 
     /* ring */
     if (s_ring) { free(s_ring); s_ring = NULL; }
@@ -559,9 +607,11 @@ static void test_p2_gap_finalize_fail_no_write(void)
     bool res = seg_write_row(row, 5, 20.0f, &meta, 10, s_wf_epoch);
 
     CHECK(g_fin_calls >= 1, "T3", "g_fin_calls=%d expected >=1", g_fin_calls);
-    CHECK(res == false, "T3", "seg_write_row returned true, expected false");
-    CHECK(g_fw_calls == 0, "T3", "g_fw_calls=%d expected 0 (no write to old file)", g_fw_calls);
-    CHECK(s_seg_fp != NULL, "T3", "s_seg_fp is NULL, expected non-NULL (finalize failed)");
+    /* ASWF 7: a failed closure drops the old file; the row goes into a NEW file, never the old one */
+    CHECK(res == true, "T3", "seg_write_row returned false, expected the row in a new file");
+    CHECK(g_open_calls == 1, "T3", "g_open_calls=%d expected 1 (new file after the failed closure)", g_open_calls);
+    CHECK(g_fw_calls == 1 && g_last_pack_fp == s_seg_fp, "T3", "row not written into the newly opened file (calls=%d)", g_fw_calls);
+
 }
 /* T4: смена параметров + finalize fail → строка не пишется */
 static void test_p2_params_change_finalize_fail_no_write(void)
@@ -583,8 +633,11 @@ static void test_p2_params_change_finalize_fail_no_write(void)
 
     bool res = seg_write_row(row, 5, 20.0f, &meta, 3, s_wf_epoch);
 
-    CHECK(res == false, "T4", "seg_write_row returned true, expected false");
-    CHECK(g_fw_calls == 0, "T4", "g_fw_calls=%d expected 0", g_fw_calls);
+    CHECK(g_fin_calls >= 1, "T4", "g_fin_calls=%d expected >=1 (interval change closes the file)", g_fin_calls);
+    CHECK(res == true, "T4", "seg_write_row returned false, expected the row in a new file");
+    CHECK(g_open_calls == 1, "T4", "g_open_calls=%d expected 1", g_open_calls);
+    CHECK(g_fw_calls == 1 && g_last_pack_fp == s_seg_fp, "T4", "row not written into the newly opened file (calls=%d)", g_fw_calls);
+
 }
 /* T5: start форсирует close, изоляция сессии */
 static void test_p2_start_forced_close_and_session_isolation(void)
@@ -597,6 +650,8 @@ static void test_p2_start_forced_close_and_session_isolation(void)
     s_v6.has_written = true;
     s_v6.last_seq = 2;
     g_fin_ok = false; /* 6 отказов финализации */
+    g_fin_keeps_fp = true; /* exercise start's abandon branch (v6-style refusal) */
+
 
     uint32_t old_sess = s_v6.rec_session;
 
@@ -624,10 +679,9 @@ static void test_p2_start_forced_close_and_session_isolation(void)
     CHECK(g_fw_calls == 1, "T5", "g_fw_calls=%d expected 1", g_fw_calls);
 
     if (g_fw_calls == 1) {
-        uint32_t rs_in_pack;
-        memcpy(&rs_in_pack, g_last_pack + 16406, 4);
+        uint32_t rs_in_pack = g_last_row.session;   /* ASWF 7 row header carries the session */
         CHECK(rs_in_pack == s_v6.rec_session, "T5",
-              "pack rec_session=0x%08x != s_v6.rec_session=0x%08x",
+              "row session=0x%08x != s_v6.rec_session=0x%08x",
               (unsigned)rs_in_pack, (unsigned)s_v6.rec_session);
         CHECK(s_seg_rec_session == s_v6.rec_session, "T5",
               "s_seg_rec_session=0x%08x != s_v6.rec_session=0x%08x",
@@ -646,17 +700,17 @@ static void test_p2_dose_same_in_segment_and_export(void)
 
     /* Write to segment */
     wf_row_meta_t meta = {0};
-#ifdef WF_ROW_META_DOSE
-    meta.dose = spectrogram_compute_dose_rate(sp, 0);
-#endif
+    meta.dose = spectrogram_compute_dose_rate(sp, 0);   /* dose is computed once, at capture */
     s_seg_fp = tmpfile();
+
     s_seg_cur = 7;
     s_seg_rows = 0;
     bool wr = seg_write_row((const uint8_t *)sp, 0, 20.0f, &meta, 0, s_wf_epoch);
     CHECK(wr == true, "T6a", "seg_write_row failed");
     if (g_fw_calls >= 1) {
         float dose_seg;
-        memcpy(&dose_seg, g_last_pack + 16398, 4);
+        memcpy(&dose_seg, &meta.dose, 4);   /* ASWF 7 rows carry no dose: the captured row meta is the reference */
+
 
         /* Export the same row from ring */
         s_capacity = 4;
@@ -693,11 +747,10 @@ static void test_p2_dose_same_in_segment_and_export(void)
 
     s_dose_k = 2.0f;
     wf_row_meta_t meta_b = {0};
-#ifdef WF_ROW_META_DOSE
-    meta_b.dose = spectrogram_compute_dose_rate(sp, 7);
-#endif
+    meta_b.dose = spectrogram_compute_dose_rate(sp, 7);   /* captured with k=2.0 */
 
     s_seg_fp = tmpfile();
+
     s_seg_cur = 7;
     s_seg_rows = 0;
     s_dose_k = 3.0f;   /* кривая сменилась после захвата строки, до записи сегмента и выдачи */
@@ -705,7 +758,8 @@ static void test_p2_dose_same_in_segment_and_export(void)
     CHECK(wr2 == true, "T6b", "seg_write_row failed (scenario B)");
     if (g_fw_calls >= 1) {
         float dose_seg_b;
-        memcpy(&dose_seg_b, g_last_pack + 16398, 4);
+        memcpy(&dose_seg_b, &meta_b.dose, 4);   /* export must keep the captured dose after the curve changed */
+
 
         /* Change dose curve, then export */
         s_dose_k = 3.0f;
