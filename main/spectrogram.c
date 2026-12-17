@@ -2031,6 +2031,7 @@ static void seg_rebuild_counters_from_disk(void)
             s_seg_reg[ri].format = scan.format;
             s_seg_reg[ri].clean = scan.clean;
             s_seg_reg[ri].fin_err = scan.clean == WF6_CLEAN_FALSE ? WF_FIN_NOT_FINALIZED : 0;
+            reg_set_info(idx, &scan.info);   // 1.2.45 (F2): сведения о записи — из файла, не от прежнего сегмента слота
         } else
             ESP_LOGW(TAG, "segment registry full");
         UNLOCK();
