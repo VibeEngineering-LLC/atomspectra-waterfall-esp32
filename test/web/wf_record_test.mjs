@@ -159,5 +159,6 @@ const iRow = page.indexOf('<div id="wf-row">'), iTax = page.indexOf('<canvas id=
 const dta = (page.match(/function drawTimeAxis\(\)\{[\s\S]*?\n\}/) || [""])[0];
 ok(`страница: шкала времени — отдельная колонка #tax слева от картинки, подписи не на водопаде (ряд ${iRow}, колонка ${iTax}, картинка ${iWrap})`, iRow > 0 && iTax > iRow && iWrap > iTax && dta.length > 0 && /getElementById\("tax"\)/.test(dta) && !/\bg\.|curx\.|fillRect/.test(dta) && /\n drawTimeAxis\(\);/.test(page) && !/drawTimeAxis\(g/.test(page));
 ok("страница: размер в КБ/МБ, дата кратко", /function recSize\(b\)/.test(page) && /function recShortDate\(s\)/.test(page) && /"rec\.mb":"МБ"/.test(page) && /"rec\.mb":"MB"/.test(page));
+ok("страница: таблица записей на всю ширину панели (у #recPanel снят max-width справок, таблица width:100%, прокрутка — в .rec-wrap)", /#recPanel \.help\{ max-width:none; \}/.test(page) && /\.rec-table\{ width:100%;/.test(page) && /\.rec-wrap\{ overflow-x:auto;/.test(page));
 if (failed) { console.log("FAILED: " + failed); process.exit(1); }
 console.log("ALL PASSED");

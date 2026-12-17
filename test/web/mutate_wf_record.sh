@@ -40,4 +40,5 @@ m "R32_tax_on_cur" 's|var tc=document.getElementById("tax");|var tc=document.get
 m "R33_labels_on_image" 's|taxx.fillText(s,W-8,y);|curx.fillText(s,10,y);|'
 m "R34_files_not_nested" 's|if(recFilesOpen\[k\])r.segs.forEach|if(false)r.segs.forEach|'
 m "R35_numbers_left" 's|.rec-table .num{ text-align:right;|.rec-table .num{ text-align:left;|'
+m "R36_table_narrow" 's|^#recPanel .help{ max-width:none; }.*$||'
 rm -f "$T"
