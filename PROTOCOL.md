@@ -159,9 +159,8 @@ TC OFF TCpot OFF Tco [0 0 … 0] TP 1000 PileUp [] PileUpThr 8192
   следующий байт обратно.
 - **CRC16:** алгоритм Modbus (полином `0xA001`), считается по `cmd + payload`.
 
-> Формат пакета и эталонный парсер описаны в документе изготовителя (см. «Источники»).
-> `components/shproto/` — отдельная реализация того же формата: имена функций и констант
-> совпадают с принятыми в документе, реализация (CRC, структура, логика приёма) отличается.
+> Эталонная реализация парсера (`shproto.c` / `shproto.h`) входит в документацию производителя.
+> В этом проекте — `components/shproto/`.
 
 ### Коды команд (пакетный уровень)
 
@@ -176,17 +175,19 @@ TC OFF TCpot OFF Tco [0 0 … 0] TP 1000 PileUp [] PileUpThr 8192
 
 - `data[0:2]` — `offset` (uint16 LE). Если `offset == 0` — начало нового спектра.
 - `data[2:]` — бины, каждый uint32 LE. Число бинов: `(len − 2) / 4`.
-- Полный спектр: `SPECTRUM_CHANNELS = 8192` каналов.
-
-Разбор в этом проекте (`main/spectrum.c`, `spectrum_process_histogram_chunk()`, сокращённо):
+- Полный спектр: `HISTOGRAM_SIZE = 8192` каналов.
 
 ```c
-uint16_t offset = data[0] | (data[1] << 8);
-size_t bin_count = (len - 2) / 4;
-for (size_t i = 0; i < bin_count && (offset + i) < SPECTRUM_CHANNELS; i++) {
-    size_t idx = 2 + i * 4;
-    s_hist_staging[offset + i] =
-        data[idx] | (data[idx+1] << 8) | (data[idx+2] << 16) | (data[idx+3] << 24);
+if (packet.cmd == 0x01) {                 // гистограмма
+    uint16_t offset = *(uint16_t*)&packet.data[0];
+    if (offset == 0) hist_width = 0;
+    uint8_t *p = &packet.data[2];
+    int count = (packet.len - 2) / 4;
+    for (int i = 0; i < count; i++) {
+        int idx = offset + i;
+        if (idx < HISTOGRAM_SIZE)
+            hist[idx] = p[i*4] | (p[i*4+1]<<8) | (p[i*4+2]<<16) | (p[i*4+3]<<24);
+    }
 }
 ```
 

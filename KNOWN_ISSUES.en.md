@@ -44,7 +44,7 @@ The cause is not established; no fix is promised and none is claimed in 1.2.36.
 In live run R8 (final build 1.2.36, 60 min), about 6 minutes after the start, the board's free memory dropped for ~25 s:
 total free heap from 729 KB to 456 KB (minimum for the run 326 KB, about 605 KB in R3-R7), free internal memory down to 1.6 KB
 (minimum about 11 KB in R3-R7). The test rig's requests ran without errors at that time (maximum 143 ms), memory returned to normal
-by itself, there were no 503 replies and no reboots. The board's pages were open in a browser at that moment; which
+by itself, there were no 503 replies and no reboots. The operator was browsing the board's pages in a browser at that moment; which
 request caused the dip is not established. No fix is claimed.
 - **[H]** A hypothesis: the dip is caused by one of the heavy page requests (for example the waterfall window or the full spectrum)
   that the test rig does not make. Not verified.
@@ -490,7 +490,7 @@ accumulator byte-by-byte looking for 10 coefficient lines plus a CRC line valid 
 (`main/text_accum.h:332-336`, was a bare `memcpy`); `main/usb_host_cdc.c:160-165` (via
 `text_accum_dispatch()`, `main/text_accum.h:443-460`) now passes
 `spectrum_process_info_response()` the found window instead of always position 0. Verified
-against a real-world fixture (an actual dump `REAL_DUMP_110`,
+against a real-world fixture (an actual dump `REAL_DUMP_110` from `.logs/cal_capture.txt`,
 CRC32 independently checked with `zlib.crc32`) and by mutation testing — 4/4 mutants killed. None of these sequences has still ever fired live — the fix closes
 a code-level vulnerability, not an observed incident.
 
@@ -631,8 +631,9 @@ after `clear`, a reboot on an empty directory, or an NVS erase the numbering res
 new segment gets the name of an already-collected one. The `wf-recorder` client ≤ v0.2
 identified segments by the (name, size) pair — with a fixed interval all full segments weigh
 the same, so a new segment was mistaken for an already-stitched one: the delete
-acknowledgement was sent **without writing the data**, and the segments were lost for good.
-Analysis: [wf-recorder#1](https://github.com/VibeEngineering-LLC/wf-recorder/issues/1).
+acknowledgement was sent **without writing the data**. A real user lost 66 segments
+(~13 h of measurements) this way — analysis in
+[wf-recorder#1](https://github.com/VibeEngineering-LLC/wf-recorder/issues/1).
 
 Fixed on both sides: firmware `v1.2.9` exposes `seg_seq` and `started_at` from the file
 header in the listing; client `v0.3.0+` identifies segments by the SHA-256 of the body and
@@ -927,7 +928,9 @@ declaration is a hard build error, not a warning.
 
 **Fix:** the unfinished recording-resume hook was removed from `usb_host_cdc.c` in the
 public repository — the build again depends only on committed symbols. The
-auto-resume-on-reconnect feature itself is not part of this version.
+auto-resume-on-reconnect feature itself stays in an unpublished local branch and will
+land as a single coherent commit together with the whole stream-to-disk recording
+subsystem (not as a lone dangling call).
 
 **Update:** the promised single commit has landed — the autonomous segment-recording
 subsystem (`spectrogram.[ch]`, the `/segments` and `/segment` endpoints, the reconnect

@@ -11,6 +11,7 @@
 #include "esp_http_server.h"
 #include "mdns.h"
 #include "mdns_txt_plan.h"        // 1.2.39: TXT службы _atomspectra._tcp (host-pure)
+#include "esp_mac.h"
 #include "esp_app_desc.h"         // 1.2.39: версия прошивки для TXT fw
 #include "cJSON.h"
 #include "freertos/FreeRTOS.h"
@@ -336,6 +337,15 @@ static void start_mdns(void)
     mdns_txt_kv_t kv[MDNS_TXT_MAX];
     const esp_app_desc_t *ad = esp_app_get_description();
     size_t n = mdns_txt_plan(sn, ad ? ad->version : NULL, 80, kv);
+    {
+    uint8_t mac[6];
+    if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK && n < MDNS_TXT_MAX) {
+        kv[n].key = "mac";
+        snprintf(kv[n].val, sizeof kv[n].val, "%02X:%02X:%02X:%02X:%02X:%02X",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        n++;
+    }
+}
     mdns_txt_item_t items[MDNS_TXT_MAX];
     for (size_t i = 0; i < n; i++) { items[i].key = kv[i].key; items[i].value = kv[i].val; }
     if (mdns_service_add(NULL, MDNS_AT_SVC, MDNS_AT_PROTO, TCP_BRIDGE_PORT, items, n) == ESP_OK)

@@ -187,7 +187,9 @@ header{ flex-wrap:wrap; gap:10px; padding:12px 12px; }
 <div class="kv"><span data-i18n="esp.flashPsram">Flash / PSRAM</span><span data-i18n="esp.flashPsramVal">16 МБ / 8 МБ</span></div>
 <div class="kv"><span>ESP-IDF</span><span>v5.4</span></div>
 <div class="kv"><span data-i18n="esp.fw">Прошивка</span><span id="fw-ver">—</span></div>
+<div class="kv"><span data-i18n="esp.mac">MAC-адрес</span><span id="board-mac">—</span></div>
 <div class="kv"><span data-i18n="esp.uptime">Uptime</span><span id="up">—</span></div>
+<div class="kv" id="fs-bad" style="display:none;color:#ff8a82"><span data-i18n="fs.bad">Память данных недоступна, запись отключена</span><span id="fs-err">—</span></div>
 <div style="margin-top:10px;display:flex;justify-content:space-between;margin-bottom:4px"><span style="font-size:11px;color:#8a9686" data-i18n="heap.title">Свободная память (heap)</span><span style="font-size:14px;font-weight:600;color:var(--accent)"><span id="heap-cur">—</span> <span class="mut" style="font-size:10px" data-i18n="unit.kb">КБ</span></span></div>
 <canvas id="heapc" width="700" height="56" style="width:100%;height:auto;display:block"></canvas>
 <div class="kv"><span data-i18n="esp.freeHeap">Free heap</span><span id="heap-kv">—</span></div>
@@ -228,6 +230,14 @@ header{ flex-wrap:wrap; gap:10px; padding:12px 12px; }
 <div class="kv"><span data-i18n="dev.mode">Режим</span><span id="dev-mode">—</span></div>
 </section>
 </div>
+<section class="panel" id="bj-panel" style="margin-top:12px">
+<div class="ttl"><span data-i18n="bj.title">Журнал перезапусков</span></div>
+<div class="kv"><span data-i18n="bj.total">Всего</span><span id="bj-sum">—</span></div>
+<div id="bj-err" style="display:none;font-size:12px;color:#ff8a82" data-i18n="bj.err">журнал недоступен</div>
+<div style="overflow-x:auto"><table id="bj-tbl" style="display:none;width:100%;border-collapse:collapse;font-size:12px;text-align:left">
+<thead><tr class="mut"><th>#</th><th data-i18n="bj.start">Начало</th><th data-i18n="bj.run">Работала</th><th data-i18n="bj.reason">Причина старта</th><th data-i18n="esp.fw">Прошивка</th></tr></thead>
+<tbody id="bj-body"></tbody></table></div>
+</section>
 </div>
 
 <div class="sys-sec" id="sec-net">
@@ -440,6 +450,9 @@ var DICT={
   "ghota.noMem":"Недостаточно свободной памяти платы для запуска установки. Перезагрузите плату и повторите.","ghota.busy":"Установка уже выполняется.",
   "ghota.rebootWait":"ожидание перезагрузки…","ghota.rebootDone":"установлено, версия %1",
   "ota.done":"Обновлено: %1 (раздел %2)",
+  "esp.mac":"MAC-адрес","fs.bad":"Память данных недоступна, запись отключена",
+  "bj.title":"Журнал перезапусков","bj.total":"Всего","bj.sum":"запусков: %1 · наработка: %2","bj.err":"журнал недоступен","bj.start":"Начало","bj.run":"Работала","bj.reason":"Причина старта","bj.noTime":"время неизвестно",
+  "bj.r.POWERON":"включение питания","bj.r.EXT":"внешний сброс","bj.r.SW":"программная перезагрузка","bj.r.PANIC":"сбой программы","bj.r.INT_WDT":"сторожевой таймер (прерывания)","bj.r.TASK_WDT":"сторожевой таймер (задача)","bj.r.WDT":"сторожевой таймер","bj.r.DEEPSLEEP":"выход из сна","bj.r.BROWNOUT":"просадка питания",
   "esp.uptime":"Uptime","esp.freeHeap":"Free heap","esp.minHeap":"Min free heap",
   "wifi.state":"Состояние","wifi.signal":"Уровень сигнала","wifi.reset":"Сбросить WiFi (режим настройки)",
   "wifi.connected":"подключено","wifi.disconnected":"не подключено",
@@ -508,6 +521,9 @@ var DICT={
   "cpu.title":"Spectrometer CPU","cpu.src":"from <code>/api/spectrum.json</code>: field <code>cpu</code>",
   "flash.title":"Flash (LittleFS)","flash.used":"used:",
   "unit.kb":"KB","unit.mb":"MB",
+  "esp.mac":"MAC address","fs.bad":"Data storage unavailable, recording disabled",
+  "bj.title":"Restart log","bj.total":"Total","bj.sum":"starts: %1 · running time: %2","bj.err":"log unavailable","bj.start":"Started","bj.run":"Ran for","bj.reason":"Start reason","bj.noTime":"time unknown",
+  "bj.r.POWERON":"power on","bj.r.EXT":"external reset","bj.r.SW":"software restart","bj.r.PANIC":"crash","bj.r.INT_WDT":"watchdog (interrupts)","bj.r.TASK_WDT":"watchdog (task)","bj.r.WDT":"watchdog","bj.r.DEEPSLEEP":"wake from sleep","bj.r.BROWNOUT":"supply voltage drop",
   "esp.chip":"Chip","esp.flashPsram":"Flash / PSRAM","esp.flashPsramVal":"16 MB / 8 MB",
   "esp.fw":"Firmware","board.title":"Board",
   "ota.title":"Firmware update","ota.button":"Update firmware","ota.manualTitle":"Manual .bin upload",
@@ -599,7 +615,7 @@ i18nInit(DICT,{
   var ta=document.getElementById("tcp-addr"); if(ta)ta.textContent=location.hostname+":8234";
   [["dose-k-val","dose.label"],["dose-curve-file","dose.curveLabel"],["bk-keep","bk.keep"],["bk-hours","bk.hours"]].forEach(function(p){var e=document.getElementById(p[0]);if(e)e.setAttribute("aria-label",t(p[1]));});
  },
- onLang:function(){try{refreshSystem();refreshDevice();refreshSpectrum();initTz();renderDoseCurveStat();navHints();}catch(e){}}
+ onLang:function(){try{refreshSystem();refreshDevice();refreshSpectrum();initTz();renderDoseCurveStat();navHints();renderBootJournal();}catch(e){}}
 });
 
 var heap=[],cpu=[],flash=[];
@@ -783,6 +799,58 @@ function spark(id,hist,color,fixed){
  ctx.strokeStyle=color;ctx.lineWidth=1.4;ctx.stroke();
 }
 
+var bjData=null, bjErr=false;
+function bjCell(tr,txt){
+ var td=document.createElement("td");
+ td.textContent=txt;
+ td.style.padding="4px 8px 4px 0";
+ td.style.borderBottom="1px solid #161c15";
+ tr.appendChild(td);
+}
+function bjReason(r){
+ var keys=["POWERON","EXT","SW","PANIC","INT_WDT","TASK_WDT","WDT","DEEPSLEEP","BROWNOUT"];
+ if(keys.indexOf(r)!==-1){
+  return t("bj.r."+r);
+ }
+ return String(r||"—");
+}
+function renderBootJournal(){
+ var sum=document.getElementById("bj-sum");
+ var body=document.getElementById("bj-body");
+ var err=document.getElementById("bj-err");
+ var tbl=document.getElementById("bj-tbl");
+ err.style.display=bjErr?"":"none";
+ tbl.style.display=bjData?"":"none";
+ if(!bjData){
+  sum.textContent="—";
+  return;
+ }
+ sum.textContent=tfmt("bj.sum",bjData.boots,fmtDur(bjData.total_s));
+ body.textContent="";
+ var entries=bjData.entries||[];
+ for(var i=0;i<entries.length;i++){
+  var e=entries[i];
+  var tr=document.createElement("tr");
+  bjCell(tr,String(e.boot));
+  var st=e.start>0?new Date(e.start*1000).toLocaleString(LANG==="en"?"en-GB":"ru-RU"):t("bj.noTime");
+  bjCell(tr,st);
+  bjCell(tr,fmtDur(e.run_s));
+  bjCell(tr,bjReason(e.reason));
+  bjCell(tr,e.fw||"—");
+  body.appendChild(tr);
+ }
+}
+async function refreshBootJournal(){
+ try{
+  var resp=await fetch("/api/boot-journal");
+  if(!resp.ok) throw new Error("http");
+  bjData=await resp.json();
+  bjErr=false;
+ }catch(e){
+  bjErr=true;
+ }
+ renderBootJournal();
+}
 async function refreshSystem(){
  try{
   var r=await(await fetch("/api/system")).json();
@@ -804,6 +872,8 @@ async function refreshSystem(){
   var su2=document.getElementById("sum-up"); if(su2)su2.textContent=fmtDur(r.uptime_sec||0);
   var shm=document.getElementById("sum-heap-min"); if(shm)shm.textContent=Math.round((r.min_free_heap||0)/1024);
   var ft=r.flash_total||0, fu=r.flash_used||0;
+  document.getElementById("fs-bad").style.display=/failed/.test(r.fs_state||"")?"":"none";
+  document.getElementById("fs-err").textContent=r.fs_error||"—";
   var pct=ft>0?(fu/ft*100):0;
   var flashSub=fmtKB(fu)+" / "+fmtKB(ft)+" "+t("unit.kb")+" ("+pct.toFixed(1)+"%)";
   document.getElementById("flash-pct").textContent=flashSub;
@@ -899,6 +969,7 @@ async function refreshDevice(){
    document.getElementById("dev-t").textContent="—";
   }
   document.getElementById("dev-serial").textContent=r.serial||"—";
+  document.getElementById("board-mac").textContent=r.mac||"—";
   // #AWF-12b F2 (release-gate-1.2.28-code.md): предпочитаем булево поле
   // calib_set прошивки (тот же предикат, что гейт авто-считывания и другие
   // страницы); запасной вариант для старой прошивки без поля — хотя бы один
@@ -1215,6 +1286,8 @@ function initOtaDropzone(){
  (window.pollWhileVisible||setInterval)(refreshSystem,2000);
  (window.pollWhileVisible||setInterval)(refreshDevice,5000);
  (window.pollWhileVisible||setInterval)(refreshSpectrum,2000);
+ await refreshBootJournal();
+ (window.pollWhileVisible||setInterval)(refreshBootJournal,30000);
  (window.pollWhileVisible||setInterval)(navHints,2000);
 })();
 </script>

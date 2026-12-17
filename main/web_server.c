@@ -41,6 +41,8 @@
 #include "freertos/task.h"
 #include "esp_system.h"
 #include "esp_app_desc.h"   // #FW-28: esp_app_get_description() → версия прошивки
+#include "esp_mac.h"
+#include "boot_journal.h"
 #include "esp_wifi.h"
 #include "esp_timer.h"
 #include "esp_littlefs.h"
@@ -202,6 +204,8 @@ static esp_err_t handle_status(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "tcp_client", tcp_bridge_client_connected());
     // AWF-1 (#3): ФС отформатирована при этой загрузке — видимость сброса flash.
     cJSON_AddBoolToObject(root, "fs_formatted", spectrum_fs_was_formatted());
+    cJSON_AddStringToObject(root, "fs_state", spectrum_fs_state());   // F01: ok/formatted/mount_failed/format_failed
+    cJSON_AddStringToObject(root, "fs_error", spectrum_fs_error());
     // AWF-4: версия/раздел — UI опрашивает /api/status после OTA-заливки,
     // чтобы показать новую версию/раздел без /api/system (там fw_version уже
     // был, handle_system, #FW-28; здесь — тот же app_desc, для той же цели).
@@ -1959,6 +1963,22 @@ static esp_err_t handle_saved_delete(httpd_req_t *req)
     return ESP_OK;
 }
 
+static esp_err_t handle_boot_journal(httpd_req_t *req)
+{
+    const size_t cap = 6144;
+    char *buf = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM);
+    int n = buf ? boot_journal_json(buf, cap) : -1;
+    if (n < 0) {
+        free(buf);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "journal");
+        return ESP_FAIL;
+    }
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_send(req, buf, n);
+    free(buf);
+    return err;
+}
+
 static esp_err_t handle_device(httpd_req_t *req)
 {
     const device_info_t *di = spectrum_get_device_info();
@@ -1974,6 +1994,15 @@ static esp_err_t handle_device(httpd_req_t *req)
     if (!root) {  // P2-7: при OOM cJSON_Add* разыменует NULL
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom");
         return ESP_FAIL;
+    }
+    {
+        uint8_t mac[6];
+        if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK) {
+            char ms[18];
+            snprintf(ms, sizeof(ms), "%02X:%02X:%02X:%02X:%02X:%02X",
+                     mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+            cJSON_AddStringToObject(root, "mac", ms);
+        }
     }
     cJSON_AddBoolToObject(root, "valid", di->valid);
     if (di->valid) {
@@ -2142,6 +2171,8 @@ static esp_err_t handle_system(httpd_req_t *req)
     }
     cJSON_AddNumberToObject(root, "flash_total", (double)s_fs_total);
     cJSON_AddNumberToObject(root, "flash_used", (double)s_fs_used);
+    cJSON_AddStringToObject(root, "fs_state", spectrum_fs_state());   // F01
+    cJSON_AddStringToObject(root, "fs_error", spectrum_fs_error());
     wifi_ap_record_t ap;
     if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
         cJSON_AddNumberToObject(root, "rssi", ap.rssi);
@@ -3080,6 +3111,7 @@ void web_server_init(void)
         {"/api/backup/*",                HTTP_POST, handle_backup_delete,    NULL},  // issue #52
         {"/api/device",                  HTTP_GET,  handle_device,           NULL},
         {"/api/system",                  HTTP_GET,  handle_system,           NULL},
+        {"/api/boot-journal",            HTTP_GET,  handle_boot_journal,     NULL},
         {"/api/usb-diag",                HTTP_GET,  handle_usb_diag,         NULL},  // #FW-22
         {"/api/usb/recover",             HTTP_POST, handle_usb_recover,      NULL},  // #FW-43
         {"/api/reboot-device",           HTTP_POST, handle_reboot_device,    NULL},

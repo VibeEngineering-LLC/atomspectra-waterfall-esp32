@@ -229,9 +229,11 @@ void usb_host_cdc_log_pkt_stats(void);
 bool usb_host_cdc_spectrometer_dead(void);
 
 void spectrum_init(void);
-// AWF-1 (#3): true, если LittleFS была отформатирована на этой загрузке
-// (mount без format_if_mount_failed не удался) — для /api/status.
+// AWF-1 (#3): true, если LittleFS была отформатирована на этой загрузке (F01: только
+// неразмеченный раздел, без сигнатуры littlefs) — для /api/status.
 bool spectrum_fs_was_formatted(void);
+const char *spectrum_fs_state(void);   // F01: "ok" | "formatted" | "mount_failed" | "format_failed"
+const char *spectrum_fs_error(void);   // esp_err_to_name() последней ошибки монтирования, "ESP_OK" — нет
 void spectrum_process_histogram_chunk(const uint8_t *data, size_t len);
 void spectrum_process_stat_packet(const uint8_t *data, size_t len);
 // #FW-8: счётчики staging-сборки свипов гистограммы (полных commit / отброшенных

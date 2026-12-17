@@ -1,4 +1,6 @@
 ﻿#include "atomspectra.h"
+#include "boot_journal.h"
+#include "esp_app_desc.h"
 #include "spectrogram.h"
 #include "boot_config.h"
 #include "session_plan.h"   // 1.2.31: новая сессия платы после Сброса спектра
@@ -84,6 +86,7 @@ void app_main(void)
     heap_caps_register_failed_alloc_callback(alloc_failed_cb);
 
     wifi_manager_init();
+    boot_journal_init(esp_app_get_description()->version);   // после nvs_flash_init (внутри wifi_manager_init)
     spectrum_boot_id_init();   // D2 (K2): boot_id после старта Wi-Fi (esp_random() - истинная случайность при работающем радио), не NVS
 
     // #FW-2/#FW-3: настройки поведения при старте платы (NVS, по умолчанию всё OFF).

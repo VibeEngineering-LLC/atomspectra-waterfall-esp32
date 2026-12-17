@@ -26,6 +26,8 @@
 #include <stddef.h>
 #include <inttypes.h>
 #include "esp_littlefs.h"
+#include "esp_partition.h"
+#include "storage_mount_plan.h"   // F01: формат только чистого раздела (без сигнатуры littlefs)
 #include "esp_timer.h"
 #include <string.h>
 #include <stdio.h>
@@ -206,6 +208,96 @@ void spectrum_add_commit_listener(void *sem)
     ESP_LOGW(TAG, "commit listeners full");
 }
 
+/* storage mount-state (file scope) */
+static storage_state_t s_fs_state = STORAGE_MOUNT_FAILED;
+static esp_err_t       s_fs_err   = ESP_ERR_INVALID_STATE;
+
+/* mount: register LittleFS VFS on the "storage" partition */
+static int st_mount(void *ctx)
+{
+    (void)ctx;
+    esp_vfs_littlefs_conf_t conf = {
+        .base_path             = STORAGE_PATH,
+        .partition_label       = "storage",
+        .format_if_mount_failed = false,
+    };
+    esp_err_t ret = esp_vfs_littlefs_register(&conf);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "LittleFS mount failed: %s", esp_err_to_name(ret));
+    }
+    return ret;
+}
+
+/* signature: read superblock blocks, look for the LittleFS magic */
+static storage_sig_t st_signature(void *ctx)
+{
+    (void)ctx;
+    const esp_partition_t *p = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "storage");
+    if (p == NULL) return STORAGE_SIG_UNKNOWN;
+
+    uint8_t *buf = malloc(STORAGE_SB_BLOCK);
+    if (buf == NULL) return STORAGE_SIG_UNKNOWN;
+
+    bool any_read_fail = false;
+    bool sig_found     = false;
+
+    for (size_t b = 0; b < STORAGE_SB_BLOCKS; b++) {
+        esp_err_t r = esp_partition_read(p, b * STORAGE_SB_BLOCK, buf, STORAGE_SB_BLOCK);
+        if (r != ESP_OK) {
+            any_read_fail = true;
+        } else if (storage_block_has_sig(buf, STORAGE_SB_BLOCK)) {
+            sig_found = true;
+            break;
+        }
+    }
+    free(buf);
+
+    if (sig_found)     return STORAGE_SIG_PRESENT;
+    if (any_read_fail) return STORAGE_SIG_UNKNOWN;
+    return STORAGE_SIG_ABSENT;
+}
+
+/* format: wipe and initialise a blank LittleFS on "storage" */
+static int st_format(void *ctx)
+{
+    (void)ctx;
+    ESP_LOGE(TAG, "storage has no LittleFS signature: formatting a blank partition");
+    return esp_littlefs_format("storage");
+}
+
+/* pause: brief delay between mount/format attempts */
+static void st_pause(void *ctx)
+{
+    (void)ctx;
+    vTaskDelay(pdMS_TO_TICKS(500));
+}
+
+/* public: drive the mount/signature/format state machine */
+static esp_err_t storage_mount(void)
+{
+    static const storage_mount_ops_t ops = {
+        .mount     = st_mount,
+        .signature = st_signature,
+        .format    = st_format,
+        .pause     = st_pause,
+    };
+
+    int err = 0;
+    s_fs_state     = storage_mount_run(&ops, NULL, &err);
+    s_fs_err       = (esp_err_t)err;
+    s_fs_formatted = (s_fs_state == STORAGE_FORMATTED);
+
+    if (s_fs_state == STORAGE_MOUNT_FAILED || s_fs_state == STORAGE_FORMAT_FAILED) {
+        ESP_LOGE(TAG, "storage unavailable (%s, %s): existing data is kept, running without flash recording",
+                 storage_state_str(s_fs_state), esp_err_to_name(s_fs_err));
+    }
+    return s_fs_err;
+}
+
+/* accessors for diagnostics */
+const char *spectrum_fs_state(void) { return storage_state_str(s_fs_state); }
+const char *spectrum_fs_error(void) { return esp_err_to_name(s_fs_err);     }
 void spectrum_init(void)
 {
     s_spec_lock = xSemaphoreCreateMutex();
@@ -232,27 +324,9 @@ void spectrum_init(void)
     else
         ESP_LOGE(TAG, "base bins alloc failed — AWF-3 base merge disabled");
     spectrum_hist_stage_reset(&s_hist_stage);
-    // AWF-1 (#3): раньше format_if_mount_failed=true стирал раздел МОЛЧА —
-    // событие видно только по факту пустого current.bin. Теперь пробуем БЕЗ
-    // формата первыми, и если mount не удался, форматируем явно и громко
-    // (ESP_LOGE с кодом ошибки), выставляя s_fs_formatted для /api/status.
-    esp_vfs_littlefs_conf_t conf = {
-        .base_path = STORAGE_PATH,
-        .partition_label = "storage",
-        .format_if_mount_failed = false,
-    };
-    esp_err_t ret = esp_vfs_littlefs_register(&conf);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "LittleFS mount failed (%s) — formatting partition 'storage'",
-                 esp_err_to_name(ret));
-        esp_err_t fmt = esp_littlefs_format("storage");
-        if (fmt != ESP_OK) {
-            ESP_LOGE(TAG, "LittleFS format failed: %s", esp_err_to_name(fmt));
-        } else {
-            s_fs_formatted = true;
-            ret = esp_vfs_littlefs_register(&conf);
-        }
-    }
+    // F01: форматируется только чистый раздел (нет сигнатуры littlefs в блоках 0-1);
+    // иначе повтор монтирования и работа без флеш-записи, причина — fs_state/fs_error.
+    esp_err_t ret = storage_mount();
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "LittleFS mount failed: %s", esp_err_to_name(ret));
     } else {

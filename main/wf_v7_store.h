@@ -9,6 +9,11 @@
 #error WF_SEG_MAX_BYTES must fit a complete RAW16 row and closure
 #endif
 #define WF_V7_WORK_BYTES (8192u * 2u + 168u)
+/* Row encoder: G64 (code 64) when strictly shorter than RAW16, otherwise RAW16 (code 2).
+ * out holds WF_V7_PACK_BYTES(n): the G64 attempt stops before it reaches 2n bytes. */
+#define WF_V7_G64_GROUP_MAX 257u
+#define WF_V7_PACK_BYTES(n) (2u * (uint32_t)(n) + WF_V7_G64_GROUP_MAX)
+uint32_t wf_v7_pack_row(const uint16_t *v, uint32_t n, uint8_t *out, size_t cap, uint8_t *code);
 bool wf_v7_rotate_before(const aswf7_writer *w, uint32_t payload_len, uint64_t limit);
 uint64_t wf_v7_effective_free(uint64_t total, uint64_t used, uint64_t duplicated_open_bytes);
 extern uint64_t wf_v7_append_us, wf_v7_sync_us; /* last row, microseconds */

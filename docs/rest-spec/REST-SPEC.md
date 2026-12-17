@@ -80,6 +80,7 @@
 | `cpu_load` | число | загрузка CPU прибора | `:200` |
 | `tcp_client` | bool | подключён ли клиент TCP-моста | `:201` |
 | `fs_formatted` | bool | ФС отформатирована при этой загрузке | `:203` |
+| `fs_state`, `fs_error` | строки | состояние раздела storage: `ok` / `formatted` / `mount_failed` / `format_failed` и имя ошибки (`ESP_OK`, если её нет); есть и в `/api/system` | `:207-208` |
 | `fw_version`, `running_partition` | строки | | `:208-210` |
 | `time` | число, с | `total_time_sec` текущего спектра | `:216` |
 | `reset_reason`, `reset_reason_code` | строка, число | причина последнего перезапуска ESP32: `POWERON/EXT/SW/PANIC/INT_WDT/TASK_WDT/WDT/DEEPSLEEP/BROWNOUT/SDIO/UNKNOWN/OTHER` | `:171-174`, `:134-148` |

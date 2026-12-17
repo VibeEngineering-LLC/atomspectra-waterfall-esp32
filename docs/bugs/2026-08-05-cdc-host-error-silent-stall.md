@@ -3,7 +3,7 @@
 **Status:** code + HW verify **PASS** 2026-08-05 · soak on **`v1.2.5`** before upstream close  
 **Firmware (incident):** `v1.2.4` · **fix ship:** `v1.2.5`  
 **Release notes:** [`docs/releases/v1.2.5-fw51-fw43-hotplug.md`](../releases/v1.2.5-fw51-fw43-hotplug.md)  
-
+**Private lab evidence:** kept only in the operator’s private lab tree (not published).
 
 ---
 
@@ -35,7 +35,7 @@ After ~115 h continuous uptime with AtomSpectra on USB-host:
 1. Spectrum counts stop increasing.
 2. UI / API still report **connected** (`analyzer_connected=true`, `usb_connected=true`, heartbeat `usb=1`).
 3. **No** reconnect, **no** banner / toast / status bit that something is wrong.
-4. The user only notices hours later (or via external debug-log review).
+4. Operator only notices hours later (or via external debug-log review).
 
 This is a product bug: loss of measurement + false health.
 
@@ -112,7 +112,7 @@ Must all be true:
 
 ---
 
-## 6. Immediate user recovery
+## 6. Immediate operator recovery
 
 On unfixed `v1.2.4` (pre-patch): physical USB reseat of the analyzer **or** reboot the gateway.
 
