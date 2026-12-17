@@ -1,5 +1,5 @@
-/* test_wf_seg_info.c - host test of wf_seg_info.h (1.2.45, audit F1, F8) and of the record fields
- * of wf_seg_rebuild_entry (audit F2). Exit 0 = all passed. */
+/* test_wf_seg_info.c - host test of wf_seg_info.h (1.2.45: audit F1, F8; second pass F-A) and of the
+ * record fields of wf_seg_rebuild_entry (audit F2). Exit 0 = all passed. */
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
@@ -13,50 +13,76 @@ static int g_fail;
 #define T(s) ((int64_t)(s) * INT64_C(10000000))
 #define D(s) ((uint64_t)(s) * UINT64_C(1000000))
 
-/* rows of one segment: first row of a session (seq 0) of length first, then n rows of 5 s */
-static wf_seg_info_t seg(uint32_t first, uint32_t n, uint32_t hint)
+/* one segment: row lengths len[0..n-1], seq from seq0 (seq0 == 0: the first row starts a session) */
+static wf_seg_info_t feed(const uint32_t *len, uint32_t n, uint32_t seq0)
 {
     wf_seg_info_t i;
     wf_seg_info_reset(&i);
     uint32_t t = 1797490000;
-    wf_seg_info_row(&i, T(t), D(first), 77, 0, hint);
-    for (uint32_t k = 1; k <= n; k++)
-        wf_seg_info_row(&i, T(t + 5 * k), D(5), 77, k, hint);
+    for (uint32_t k = 0; k < n; k++) {
+        t += len[k];
+        wf_seg_info_row(&i, T(t), D(len[k]), 77, seq0 + k);
+    }
     return i;
+}
+
+/* second pass F-A: the writer (rows one by one, open step published, the finished segment published
+ * from its rows) and the rebuild after a reboot (scan of the same rows, wf_seg_rebuild_entry, then the
+ * scan info) give the same step */
+static void same_after_reboot(const char *name, const uint32_t *len, uint32_t n, uint32_t seq0, uint32_t want)
+{
+    wf_seg_info_t w;
+    wf_seg_info_reset(&w);
+    uint32_t t = 1797490000, open_step = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        t += len[k];
+        wf_seg_info_row(&w, T(t), D(len[k]), 77, seq0 + k);
+        open_step = wf_seg_info_open_step(&w, 5);
+    }
+    wf_seg_info_t s = feed(len, n, seq0);
+    wf_seg_reg_t e;
+    memset(&e, 0, sizeof e);
+    e.step = 9999;
+    wf_seg_rebuild_entry(&e, 77, 77, 0, n, 4096, 0, NULL, 0);
+    e.step = s.step;   /* reg_set_info after the rebuild copies the scan info */
+    printf("%s: finished %u, after reboot %u (open %u)\n", name, (unsigned)w.step, (unsigned)e.step, (unsigned)open_step);
+    CHECK(w.step == want && e.step == want);
 }
 
 int main(void)
 {
     static const uint32_t firsts[3] = {78, 11, 0};
     for (int f = 0; f < 3; f++) {
-        wf_seg_info_t a = seg(firsts[f], 0, 5);
-        CHECK(a.step == 5);                    /* writer: one row, the interval is the step */
-        wf_seg_info_t b = seg(firsts[f], 1, 0);
-        CHECK(b.step == 5);                    /* boot scan: one 5 s row after the first row */
-        wf_seg_info_t c = seg(firsts[f], 30, 0);
-        CHECK(c.step == 5 && c.firm && c.rows == 31);
-        wf_seg_info_t d = seg(firsts[f], 30, 5);
-        CHECK(d.step == 5 && d.firm);
+        uint32_t a[31];
+        a[0] = firsts[f];
+        for (int k = 1; k < 31; k++) a[k] = 5;
+        wf_seg_info_t one = feed(a, 1, 0);
+        CHECK(one.step == firsts[f] && wf_seg_info_open_step(&one, 5) == 5);   /* open segment: the interval */
+        wf_seg_info_t two = feed(a, 2, 0);
+        CHECK(two.step == 5 && wf_seg_info_open_step(&two, 5) == 5);
+        wf_seg_info_t all = feed(a, 31, 0);
+        CHECK(all.step == 5 && all.firm && all.rows == 31);
     }
-    /* a reset row (long length, seq != 0) after the step is confirmed does not change it */
-    wf_seg_info_t r = seg(78, 10, 0);
-    wf_seg_info_row(&r, T(1797490100), D(3600), 77, 11, 0);
-    CHECK(r.step == 5);
-    /* one 599 s row among 600 s rows: the step stays 600 */
+    static const uint32_t jit[6] = {5, 6, 5, 6, 5, 6}, tail[5] = {5, 6, 5, 6, 2}, shortseg[2] = {78, 6};
+    static const uint32_t steady[5] = {600, 600, 599, 600, 600}, reset[4] = {5, 5, 5, 3600};
+    same_after_reboot("jitter 5/6", jit, 6, 1, 5);
+    same_after_reboot("jitter and a short last row", tail, 5, 1, 5);
+    same_after_reboot("short segment (session start and 1 row)", shortseg, 2, 0, 6);
+    same_after_reboot("one 599 among 600", steady, 5, 1, 600);
+    same_after_reboot("reset row after a confirmed step", reset, 4, 1, 5);
+
+    /* audit F8: the clock steps back: t_last stays the latest end */
     wf_seg_info_t j;
     wf_seg_info_reset(&j);
-    static const uint32_t lens[5] = {600, 600, 599, 600, 600};
     for (uint32_t k = 0; k < 5; k++)
-        wf_seg_info_row(&j, T(1797450000 + 600 * k), D(lens[k]), 9, k + 1, 0);
-    CHECK(j.step == 600);
-    /* audit F8: the clock steps back: t_last stays the latest end */
-    wf_seg_info_row(&j, T(1797440000), D(600), 9, 6, 0);
-    CHECK(j.t_last == 1797450000 + 600 * 4 && j.t_first == 1797450000);
+        wf_seg_info_row(&j, T(1797450000 + 600 * k), D(steady[k]), 9, k + 1);
+    wf_seg_info_row(&j, T(1797440000), D(600), 9, 6);
+    CHECK(j.t_last == 1797450000 + 600 * 4 && j.t_first == 1797450000 && j.step == 600);
     /* rows without time first: t_first = first row with time */
     wf_seg_info_t n;
     wf_seg_info_reset(&n);
-    wf_seg_info_row(&n, INT64_MIN, D(5), 3, 0, 0);
-    wf_seg_info_row(&n, T(1797490005), D(5), 3, 1, 0);
+    wf_seg_info_row(&n, INT64_MIN, D(5), 3, 0);
+    wf_seg_info_row(&n, T(1797490005), D(5), 3, 1);
     CHECK(n.t_first == 1797490005 && n.t_last == 1797490005 && n.step == 5);
 
     /* audit F2: a registry slot reused by the rebuild carries no record info of its previous segment */

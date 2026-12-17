@@ -697,6 +697,7 @@ static bool seg_finalize(void)
     LOCK();
     s_status.seg_count++;
     if (err) s_status.write_errors++;
+    reg_set_info(s_seg_cur, &s_seg_info);   // F-A: завершённый сегмент — шаг по строкам, как при загрузке (не зависит от перезагрузки)
     reg_mark_finalized(s_seg_cur, s_seg_rows, bytes);
     int ri = reg_find(s_seg_cur);
     if (ri >= 0) {
@@ -1142,7 +1143,7 @@ static seg_scan_t seg_scan(FILE *f, uint32_t idx, uint32_t bytes)
         if (!wf_v7_read_open(f, &c)) return out;
         wf_v7_record_t row;
         while (wf_v7_read_next(f, &c, NULL, 0, &row) == 1) {
-            wf_seg_info_row(&out.info, row.end_ticks, row.duration_us, row.session, row.seq, 0);
+            wf_seg_info_row(&out.info, row.end_ticks, row.duration_us, row.session, row.seq);
             if (c.rows == 1 && row.end_ticks != INT64_MIN &&
                 row.duration_us <= (uint64_t)INT64_MAX / 10u &&
                 row.end_ticks >= (int64_t)(row.duration_us * 10u))
@@ -1411,8 +1412,10 @@ static bool seg_write_row(const uint8_t *row, uint16_t dur, float temp, const wf
     s_seg_rows++;
     LOCK();
     s_status.flash_rows++;
-    wf_seg_info_row(&s_seg_info, r.t, r.d_us, r.session, r.seq, s_seg_interval);   // 1.2.45: после успешной записи строки; шаг до подтверждения — интервал (F1)
-    reg_set_info(s_seg_cur, &s_seg_info);
+    wf_seg_info_row(&s_seg_info, r.t, r.d_us, r.session, r.seq);   // 1.2.45: после успешной записи строки
+    wf_seg_info_t pub = s_seg_info;   // F1: пока у строк сегмента нет длительности, шаг открытого сегмента — интервал
+    pub.step = wf_seg_info_open_step(&s_seg_info, s_seg_interval);
+    reg_set_info(s_seg_cur, &pub);
     reg_update_open(s_seg_cur, s_seg_rows, (uint32_t)s_v7.end, g + 1);
     UNLOCK();
     FSUNLOCK();

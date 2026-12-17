@@ -145,7 +145,7 @@ int main(int argc, char **argv)
         int64_t started = 0;
 
         while (wf_v7_read_next(f, &c, NULL, 0, &row) == 1) {
-            wf_seg_info_row(&info, row.end_ticks, row.duration_us, row.session, row.seq, 0);
+            wf_seg_info_row(&info, row.end_ticks, row.duration_us, row.session, row.seq);
             if (c.rows == 1) {
                 if (row.end_ticks != INT64_MIN &&
                     row.end_ticks >= (int64_t)(row.duration_us * 10u)) {
