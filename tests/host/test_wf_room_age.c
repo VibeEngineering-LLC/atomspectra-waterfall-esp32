@@ -541,6 +541,20 @@ static void case_q(uint32_t step, int64_t limit_sec)
 }
 
 /* ---------- main ---------- */
+/* second pass F-B: without a registry the writer stores nothing and says so: a write error per row */
+static void case_s(void)
+{
+    printf("case s\n");
+    setup(3, 1000000);
+    s_seg_reg = NULL;
+    disk_n = 3;
+    uint32_t e0 = s_status.write_errors;
+    CHECK(!row());
+    CHECK(!row());
+    CHECK(s_status.write_errors == e0 + 2);
+    CHECK(n_unlink == 0 && disk_n == 3);
+    s_seg_reg = s_seg_reg_arr;
+}
 /* audit F3: the registry is missing (its allocation failed): make_room deletes nothing */
 static void case_r(void)
 {
@@ -575,6 +589,7 @@ int main(void)
     case_o();
     case_p();
 
+    case_s();
     case_r();
     if (g_fail == 0) {
         printf("ALL PASSED\n");

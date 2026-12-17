@@ -221,7 +221,8 @@ static int             s_dose_curve_n = 0;
 static SemaphoreHandle_t s_lock    = NULL;
 static SemaphoreHandle_t s_fs_lock = NULL;
 static SemaphoreHandle_t s_fs_sig  = NULL;
-static wf_seg_reg_t    s_seg_reg[WF_REG_CAP];
+static wf_seg_reg_t    s_seg_reg_arr[WF_REG_CAP];
+static wf_seg_reg_t   *s_seg_reg = s_seg_reg_arr;   // pointer as in the firmware (F-B guard tests it)
 static uint32_t        s_fs_flushed = 0;
 static uint32_t        s_prev[WF_CHANNELS];
 static uint32_t        s_prev_total = 0;
@@ -274,7 +275,7 @@ static void seg_reg_close_dropped(uint32_t seq, uint32_t rows)
 { (void)seq;(void)rows; }
 
 static void reg_clear_ranges(void)
-{ memset(s_seg_reg, 0, sizeof(s_seg_reg)); }
+{ memset(s_seg_reg_arr, 0, sizeof(s_seg_reg_arr)); }
 
 static int reg_snapshot_locked(wf_seg_reg_t *out, int cap)
 { (void)out;(void)cap; return 0; }
@@ -479,7 +480,7 @@ static void reset_env(void)
     s_lock = NULL;
     s_fs_lock = NULL;
     s_fs_sig = NULL;
-    memset(s_seg_reg, 0, sizeof(s_seg_reg));
+    memset(s_seg_reg_arr, 0, sizeof(s_seg_reg_arr));
 
     /* ring */
     if (s_ring) { free(s_ring); s_ring = NULL; }

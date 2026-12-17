@@ -921,7 +921,7 @@ static void make_room(uint32_t need)
 {
     /* audit F3: no registry (its allocation failed at init) means nothing is known about the files:
      * a full registry would be counted forever and every completed segment deleted. Delete nothing;
-     * the writer cannot open a segment either (seg_open_new counts write_errors). */
+     * the writer stores no row either (seg_write_row counts a write error per row, second pass F-B). */
     static bool s_noreg_logged;
     if (!s_seg_reg) {
         if (!s_noreg_logged) ESP_LOGE(TAG, "segment registry missing: recording off, nothing is evicted");
@@ -1328,6 +1328,12 @@ static wf_open_backoff_t s_open_backoff;    // pause between failed segment open
 static uint32_t          s_seg_open_fail;   // number of failed segment opens
 static bool seg_write_row(const uint8_t *row, uint16_t dur, float temp, const wf_row_meta_t *meta, uint32_t g, uint32_t row_epoch)
 {
+    if (!s_seg_reg) {   /* second pass F-B: no registry - no row is stored; a write error per row, visible in the status */
+        LOCK();
+        s_status.write_errors++;
+        UNLOCK();
+        return false;
+    }
     (void)temp; /* Unsupported metadata remains in the live RAM/export path. */
     uint8_t code = 2;   /* 1.2.44: G64 when shorter than RAW16; encoded outside FSLOCK */
     uint32_t plen = s_g64 ? wf_v7_pack_row((const uint16_t *)row, WF_CHANNELS, s_g64,
