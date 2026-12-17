@@ -89,6 +89,94 @@ static bool strict_count(const char *path,
     return true;
 }
 
+static bool row7_magic_prefix_ok(const uint8_t *p, size_t k)
+{
+    static const uint8_t magics[4][4] = {
+        {'R','O','W','7'},
+        {'B','L','K','7'},
+        {'S','T','A','7'},
+        {'C','K','P','7'},
+    };
+    for (int m = 0; m < 4; m++) {
+        if (memcmp(p, magics[m], k) == 0)
+            return true;
+    }
+    return false;
+}
+
+/* A corrupt length field may hide complete ROW7 records. The vendor
+ * check_tail refuses such files, so salvage must not cut them.
+ * Scan the tail for a ROW7 whose CRC validates (intact or rebuilt). */
+static bool tail_has_whole_row(FILE *src, uint64_t good, uint64_t size, uint32_t channels)
+{
+    if (good >= size)
+        return false;
+
+    uint64_t n64 = size - good;
+    if (n64 > (uint64_t)4u * channels + 512u)
+        return true;
+
+    size_t n = (size_t)n64;
+
+    uint8_t *buf = (uint8_t *)heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (buf == NULL)
+        return true;
+
+    if (fseek(src, (long)good, SEEK_SET) != 0 || fread(buf, 1, n, src) != n) {
+        heap_caps_free(buf);
+        return true;
+    }
+
+    size_t budget = 8u * 1024u * 1024u;
+
+    /* Pass 1: length field intact */
+    for (size_t i = 0; i + 48 <= n; i++) {
+        if (memcmp(buf + i, "ROW7", 4) != 0)
+            continue;
+        uint32_t len = aswf7_get_u32(buf + i + 4);
+        if (len < 48u || (size_t)len > n - i)
+            continue;
+        size_t crc_len = (size_t)len - 4u;
+        if (crc_len > budget) { heap_caps_free(buf); return true; }
+        budget -= crc_len;
+        uint32_t crc = ASWF7_CRC32(0, buf + i, crc_len);
+        if (crc == aswf7_get_u32(buf + i + len - 4u)) {
+            heap_caps_free(buf);
+            return true;
+        }
+    }
+
+    /* Pass 2: length field damaged; rebuild it */
+    for (size_t i = 0; i + 48 <= n; i++) {
+        if (memcmp(buf + i, "ROW7", 4) != 0)
+            continue;
+        for (size_t end = i + 48; end <= n; end++) {
+            size_t k = (n - end < 4u) ? (n - end) : 4u;
+            if (k > 0u && !row7_magic_prefix_ok(buf + end, k))
+                continue;
+
+            size_t L = end - i;
+            size_t crc_bytes = L - 4u;
+            if (crc_bytes > budget) { heap_caps_free(buf); return true; }
+            budget -= crc_bytes;
+
+            uint8_t pre[8];
+            pre[0] = 'R'; pre[1] = 'O'; pre[2] = 'W'; pre[3] = '7';
+            aswf7_put_u32(pre + 4, (uint32_t)L);
+
+            uint32_t crc = ASWF7_CRC32(0, pre, 8u);
+            crc = ASWF7_CRC32(crc, buf + i + 8u, L - 12u);
+            if (crc == aswf7_get_u32(buf + end - 4u)) {
+                heap_caps_free(buf);
+                return true;
+            }
+        }
+    }
+
+    heap_caps_free(buf);
+    return false;
+}
+
 /* Copy the good prefix to a temp file, recover it, verify row count, rename. */
 static bool salvage(const char *path,
                     aswf7_resume_state *history,
@@ -129,6 +217,13 @@ static bool salvage(const char *path,
     /* Only salvage a torn tail: clean end, not completed, and something to cut. */
     if (!(r == 0 && !c.completed && (uint64_t)good < c.size)) {
         fclose(src);
+        return false;
+    }
+
+    /* F1: never cut complete rows hidden behind a damaged length (as check_tail refuses). */
+    if (tail_has_whole_row(src, (uint64_t)good, c.size, c.channels)) {
+        fclose(src);
+        ESP_LOGW(TAG, "salvage refused path=%s: complete row after cut=%ld", path, good);
         return false;
     }
 

@@ -499,6 +499,114 @@ static void refuse_case(void) {
     free(work);
     printf("PASS refuse corrupt+torn: original unchanged\n");
 }
+/* F1 of release gate 1.2.44: a damaged length field near the end of a G64 file hides complete rows;
+ * recovery must refuse and leave the original byte-identical, as the old recover did (report case: 6 rows, row 4 length = 48+4*CH). */
+static void lenbad_case(void)
+{
+    uint8_t *pack = (uint8_t *)malloc(WF_V7_PACK_BYTES(CH));
+    uint8_t *work = (uint8_t *)malloc(WF_V7_WORK_BYTES);
+    CHECK(pack != NULL);
+    CHECK(work != NULL);
+
+    FILE *f = fopen("lenbad_base.aswf", "w+b");
+    CHECK(f != NULL);
+    aswf7_writer w = {0};
+    CHECK(aswf7_create(&w, f, g_json, g_json_len, CH, ASWF7_MASK_APPEND, t_sync, NULL) == 0);
+
+    for (int r = 240; r < 246; r++) {
+        uint8_t code = 0;
+        uint32_t len = wf_v7_pack_row(g_rows + (size_t)r * CH, CH, pack, WF_V7_PACK_BYTES(CH), &code);
+        CHECK(len > 0 && code == 64);
+        CHECK(!wf_v7_rotate_before(&w, len, WF_SEG_MAX_BYTES));
+        aswf7_row row = {
+            .t           = INT64_C(17000000000000000) + (int64_t)r * INT64_C(50000000),
+            .d_us        = g_dur[r],
+            .session     = 42,
+            .seq         = r,
+            .code        = code,
+            .payload     = pack,
+            .payload_len = len
+        };
+        CHECK(wf_v7_append_sync(&w, &row, work, WF_V7_WORK_BYTES) == 0);
+    }
+    fflush(f);
+    aswf7_abort(&w);
+
+    long n;
+    uint8_t *full = slurp("lenbad_base.aswf", &n);
+    CHECK(full != NULL);
+
+    long off[6];
+    off[0] = -1;
+    for (long i = 0; i <= n - 4; i++) {
+        if (memcmp(full + i, "ROW7", 4) == 0) { off[0] = i; break; }
+    }
+    CHECK(off[0] >= 0);
+    for (int k = 0; k < 5; k++) {
+        off[k + 1] = off[k] + (long)aswf7_get_u32(full + off[k] + 4);
+    }
+    for (int k = 0; k < 6; k++) {
+        CHECK(off[k] + 48 <= n);
+        CHECK(memcmp(full + off[k], "ROW7", 4) == 0);
+    }
+    CHECK(off[5] + (long)aswf7_get_u32(full + off[5] + 4) == n);
+
+    const uint32_t bad_len = 48u + 4u * (uint32_t)CH;
+
+    for (int v = 0; v < 3; v++) {
+        uint8_t *b = (uint8_t *)malloc((size_t)n);
+        CHECK(b != NULL);
+        memcpy(b, full, (size_t)n);
+
+        unsigned expected;
+        if (v == 0) {
+            aswf7_put_u32(b + off[3] + 4, bad_len);
+            expected = 3;
+        } else if (v == 1) {
+            aswf7_put_u32(b + off[5] + 4, bad_len);
+            expected = 5;
+        } else {
+            aswf7_put_u32(b + off[3] + 4, bad_len);
+            b[off[3] + 60] ^= 0x55;
+            b[off[5]] ^= 0x01;
+            expected = 3;
+        }
+
+        put("lenbad.aswf", b, n);
+        put("rcv.tmp", (const uint8_t *)"x", 1);
+
+        FILE *fr = fopen("lenbad.aswf", "rb");
+        CHECK(fr != NULL);
+        wf_v7_cursor_t c = {0};
+        CHECK(wf_v7_read_open(fr, &c));
+        unsigned rows = 0;
+        while (wf_v7_read_next(fr, &c, NULL, 0, NULL) == 1) {
+            rows++;
+        }
+        CHECK(rows == expected);
+        CHECK(!c.completed);
+        fclose(fr);
+
+        CHECK(!wf_v7_recover_file("lenbad.aswf"));
+
+        long m;
+        uint8_t *cur = slurp("lenbad.aswf", &m);
+        CHECK(cur != NULL);
+        CHECK(m == n && memcmp(cur, b, (size_t)n) == 0);
+        free(cur);
+
+        FILE *tf = fopen("rcv.tmp", "rb");
+        CHECK(tf == NULL);
+
+        printf("PASS lenbad v%d: rows_before_damage=%u original unchanged\n", v, (unsigned)expected);
+
+        free(b);
+    }
+
+    free(full);
+    free(pack);
+    free(work);
+}
 static void mode_torn(int argc, char **argv) {
     /* load real data */
     uint16_t *real = malloc(64 * CH * sizeof(uint16_t));
@@ -521,6 +629,7 @@ static void mode_torn(int argc, char **argv) {
     torn_case("B", 257, 0, 64);
     torn_case("C", 32, 320, 2);
     refuse_case();
+    lenbad_case();
 
     /* board recovery check */
     uint16_t *buf = malloc(CH * sizeof(uint16_t));
