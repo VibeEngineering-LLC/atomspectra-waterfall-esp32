@@ -163,3 +163,36 @@ static inline uint32_t wf_hist_run(const wf_hist_req_t *q, const wf_hist_seg_t *
     /* Step 5. */
     return emitted;
 }
+
+/* 1.2.45: rows [skip, skip + q->want) of ONE segment, oldest first, every readable row (no ring
+ * filter): the page reads a whole record segment by segment, at most 256 rows per request.
+ * A damaged suffix ends the segment (the reader stops). Returns the number of rows emitted. */
+static inline uint32_t wf_hist_seg(const wf_hist_req_t *q, uint32_t idx, uint32_t skip)
+{
+    if (q->pin && !q->pin(q->ctx, idx))
+        return 0;
+    wf_v7_cursor_t c;
+    FILE *f = wf_hist_open(q, idx, &c);
+    if (!f) {
+        if (q->unpin)
+            q->unpin(q->ctx, idx);
+        return 0;
+    }
+    uint32_t j = 0, sent = 0;
+    wf_v7_record_t r;
+    while (sent < q->want) {
+        bool skipped = j < skip;   /* skipped rows are walked without decoding the payload */
+        if (wf_v7_read_next(f, &c, skipped ? NULL : q->buf, skipped ? 0 : q->channels, &r) != 1)
+            break;
+        j++;
+        if (skipped)
+            continue;
+        if (!q->emit(q->ctx, &r, q->buf))
+            break;
+        sent++;
+    }
+    fclose(f);
+    if (q->unpin)
+        q->unpin(q->ctx, idx);
+    return sent;
+}

@@ -400,6 +400,11 @@ int wf_v7_append_sync(aswf7_writer *w, const aswf7_row *row, uint8_t *work, size
     return g_append_rc;
 }
 void aswf7_abort(aswf7_writer *w) { (void)w; }
+/* 1.2.45: record info of the open segment (session/seq/time/step for the record list) */
+#include "wf_seg_info.h"
+static wf_seg_info_t s_seg_info;
+static wf_seg_info_t g_last_info;
+static void reg_set_info(uint32_t idx, const wf_seg_info_t *in) { (void)idx; g_last_info = *in; }
 /* ── 12. Включение настоящего wf_v6_fw.inc ─────────────────────────── */
 #include "../../main/wf_v6_fw.inc"
 

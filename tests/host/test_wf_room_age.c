@@ -276,6 +276,9 @@ U static int   seg_cal_n(const void *s) { (void)s; return 0; }
 #define reg_update_open(...)      ((void)0)
 #define seg_reg_close_dropped(...) ((void)0)
 #define aswf7_abort(...)          ((void)0)
+#define reg_set_info(...)         ((void)0)   /* 1.2.45: record info of the open segment */
+#include "wf_seg_info.h"
+U static wf_seg_info_t s_seg_info;
 
 /* ---------- pull in the real firmware functions ---------- */
 #include "fn_wf_room.inc"
