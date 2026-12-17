@@ -57,25 +57,30 @@ nav .on{ font-weight:600; color:#e8efe2; border-bottom:2px solid var(--accent); 
 #slc-box{ --wf-slider:16px; --wf-gap:8px; --wf-tax:60px; padding:0 calc(16px + var(--wf-slider) + var(--wf-gap)) 14px calc(16px + var(--wf-tax) + var(--wf-gap)); }
 #cbar{ flex:0 0 56px; width:56px; align-self:flex-start; }
 .recnote{ color:#e8b04a; margin:2px 0 6px; font-size:12px; }
-.rec-list{ display:grid; grid-template-columns:repeat(auto-fill,minmax(250px,1fr)); gap:10px; margin-top:4px; }
-.rec-card{ background:#0d110c; border:1px solid var(--bd); border-radius:10px; padding:10px 12px; display:flex; flex-direction:column; gap:8px; min-width:0; }
-.rec-card.on{ border-color:rgba(52,211,192,.55); background:var(--accent-dim); box-shadow:0 0 0 1px rgba(52,211,192,.25) inset; }
-.rc-head{ display:flex; align-items:center; justify-content:space-between; gap:8px; }
-.rc-start{ color:#e8efe2; font-size:13px; font-weight:600; white-space:nowrap; }
+.rec-wrap{ overflow-x:auto; margin-top:4px; border:1px solid var(--bd); border-radius:10px; }
+.rec-table{ width:100%; min-width:640px; border-collapse:collapse; font-size:12px; }
+.rec-table th{ text-align:left; font-weight:500; font-size:11px; color:var(--dim); padding:8px 12px; border-bottom:1px solid var(--bd); background:#0d110c; white-space:nowrap; }
+.rec-table th.num{ text-align:right; }
+.rec-table td{ padding:0 12px; height:36px; border-bottom:1px solid #1a2018; color:var(--txt); white-space:nowrap; vertical-align:middle; }
+.rec-table tbody tr:last-child td{ border-bottom:0; }
+.rec-table .num{ text-align:right; font-variant-numeric:tabular-nums; }
+.rec-table tr.rec-row:hover td{ background:#131812; }
+.rec-table tr.on td{ background:var(--accent-dim); }
+.rec-table tr.rec-row.on td:first-child{ box-shadow:inset 3px 0 0 var(--accent); }
+.rc-start{ color:#e8efe2; font-weight:600; }
+.rec-table td.rc-act{ text-align:right; }
+.rc-act > *{ margin-left:6px; vertical-align:middle; }
+.btn.xs{ padding:3px 9px; font-size:11.5px; border-radius:6px; }
+.btn.xs.link{ background:transparent; border-color:transparent; color:var(--accent); }
+.rec-table tr.rec-file td{ height:30px; font-size:11.5px; color:#aeb6a8; background:#0b0e0a; }
+.rec-table tr.rec-file.on td{ background:rgba(52,211,192,.06); }
+.rec-table td.rc-fname{ padding-left:28px; overflow:hidden; text-overflow:ellipsis; max-width:280px; }
+.rc-dim{ color:var(--dim); }
 .badge{ border-radius:999px; padding:2px 9px; font-size:11px; border:1px solid; white-space:nowrap; }
 .badge.run{ color:#e8b04a; border-color:rgba(232,176,74,.5); background:rgba(232,176,74,.1); }
 .badge.done{ color:var(--dim); border-color:#2a322a; background:#121711; }
 .badge.on{ color:var(--accent); border-color:rgba(52,211,192,.5); background:var(--accent-dim); }
 #bRecLive[hidden]{ display:none; }
-.rc-meta{ display:grid; grid-template-columns:repeat(4,auto); justify-content:space-between; gap:2px 10px; font-size:12px; color:var(--txt); }
-.rc-meta i{ display:block; font-style:normal; font-size:10.5px; color:var(--dim); }
-.rc-act{ display:flex; align-items:flex-start; gap:10px; flex-wrap:wrap; }
-.rc-act .btn.sm{ padding:4px 10px; font-size:11.5px; }
-.rc-files{ flex:1 1 auto; min-width:0; padding-top:3px; }
-.rc-files summary{ cursor:pointer; color:var(--accent); font-size:11.5px; }
-.rc-file{ display:flex; align-items:center; justify-content:space-between; gap:8px; padding:4px 0; border-top:1px solid #1a2018; font-size:11.5px; color:#aeb6a8; }
-.rc-file span{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
-@media (max-width:520px){ .rec-list{ grid-template-columns:1fr; } .rc-meta{ grid-template-columns:repeat(2,auto); } }
 #tax{ flex:0 0 var(--wf-tax); width:var(--wf-tax); align-self:flex-start; }   /* 1.2.45: шкала времени — своя колонка, картинка начинается правее */
 #wf-row #wrap-wf{ flex:1 1 auto; min-width:0; }
 #wf-sb{ position:relative; flex:0 0 var(--wf-slider); width:var(--wf-slider); }   /* #AWF-UI-1 (проход A №1): слайдер вне потока — высоту ряда задаёт только канвас, иначе при малой WFHd #cur растягивается по высоте слайдера */
@@ -1220,39 +1225,38 @@ function recShortDate(s){var d=new Date(s*1000),p=function(n){return(n<10?"0":""
 function recSize(b){b=b||0;return b<1048576?(b/1024).toFixed(b<10240?1:0)+" "+t("seglist.kb"):(b/1048576).toFixed(1)+" "+t("rec.mb");}
 function recEl(tag,cls,txt){var x=document.createElement(tag);if(cls)x.className=cls;if(txt!=null)x.textContent=txt;return x;}
 var recFilesOpen={};   // раскрытые «файлы» по ключу записи: список перерисовывается на каждой строке
-/* список записей — карточки: начало, состояние (бейдж), длительность, шаг, строки, размер, «открыть», «файлы» со «скачать» внутри */
+/* список записей — таблица: начало, длительность, шаг, строки, размер, состояние (бейдж), действия; «файлы» раскрываются вложенными строками со «скачать» */
 function recRender(){
  var box=document.getElementById("segList");if(!box)return;
  var bl=document.getElementById("bRecLive");if(bl)bl.hidden=wfrIsLive(recList,recOpen);   // «к текущей записи» — только когда показана прошлая запись
  if(!recList.length){box.textContent=t("seglist.empty");return;}
- var list=recEl("div","rec-list"),last=recList[recList.length-1];
+ var wrap=recEl("div","rec-wrap"),table=recEl("table","rec-table"),thead=recEl("thead"),htr=recEl("tr"),tb=recEl("tbody"),last=recList[recList.length-1];
+ [[t("rec.start"),null],[t("rec.dur"),"num"],[t("rec.step"),"num"],[t("seglist.rows"),"num"],[t("seglist.size"),"num"],[t("seglist.state"),null],["",null]].forEach(function(h){htr.appendChild(recEl("th",h[1],h[0]));});
+ thead.appendChild(htr);table.appendChild(thead);
  recList.slice().reverse().forEach(function(r){
-  var c=recEl("div","rec-card"+(wfrSame(r,recOpen)?" on":"")),hd=recEl("div","rc-head"),k=recKey(r);
-  hd.appendChild(recEl("span","rc-start",r.legacy||r.notime?"—":recShortDate(wfrStart(r))));
-  hd.appendChild(recEl("span","badge "+(r.running?"run":"done"),r.running?t("rec.running"):t("rec.done")));
-  c.appendChild(hd);
-  var mt=recEl("div","rc-meta");
-  [[t("rec.dur"),r.legacy?"—":wfrDur(r.notime?r.rows*r.step:r.t_last-wfrStart(r))],[t("rec.step"),r.legacy?"—":r.step+" "+t("rec.s")],[t("seglist.rows"),String(r.rows)],[t("seglist.size"),recSize(r.bytes)]].forEach(function(kv){var s=recEl("span",null,kv[1]);s.insertBefore(recEl("i",null,kv[0]),s.firstChild);mt.appendChild(s);});
-  c.appendChild(mt);
-  var act=recEl("div","rc-act");
-  if(!r.legacy){if(wfrSame(r,recOpen))act.appendChild(recEl("span","badge on",t("rec.shown")));else{var b=recEl("button","btn sm",t("rec.open"));b.onclick=function(){recFollow=(r===last);recOpenRec(r);};act.appendChild(b);}}
-  var d=recEl("details","rc-files");d.appendChild(recEl("summary",null,tfmt("rec.files",r.segs.length)));
-  r.segs.forEach(function(e){
-   var p=recEl("div","rc-file");p.appendChild(recEl("span",null,e.name+" · "+e.rows+" · "+recSize(e.bytes)));
-   if(e.finalized){var bd=recEl("button","btn sm",t("seglist.dl"));bd.onclick=function(){window.heavyDownload("/api/waterfall/segment?name="+encodeURIComponent(e.name),e.name).catch(function(err){lg(String(err));});};p.appendChild(bd);}
-   else p.appendChild(recEl("span",null,t("seglist.open")));
-   d.appendChild(p);
+  var on=wfrSame(r,recOpen),k=recKey(r),tr=recEl("tr","rec-row"+(on?" on":""));
+  [[r.legacy||r.notime?"—":recShortDate(wfrStart(r)),"rc-start"],[r.legacy?"—":wfrDur(r.notime?r.rows*r.step:r.t_last-wfrStart(r)),"num"],[r.legacy?"—":r.step+" "+t("rec.s"),"num"],[String(r.rows),"num"],[recSize(r.bytes),"num"]].forEach(function(c){tr.appendChild(recEl("td",c[1],c[0]));});
+  var st=recEl("td");st.appendChild(recEl("span","badge "+(r.running?"run":"done"),r.running?t("rec.running"):t("rec.done")));tr.appendChild(st);
+  var act=recEl("td","rc-act");
+  if(!r.legacy){if(on)act.appendChild(recEl("span","badge on",t("rec.shown")));else{var b=recEl("button","btn xs",t("rec.open"));b.onclick=function(){recFollow=(r===last);recOpenRec(r);};act.appendChild(b);}}
+  var fb=recEl("button","btn xs link",tfmt("rec.files",r.segs.length)+(recFilesOpen[k]?" ▾":" ▸"));fb.setAttribute("aria-expanded",recFilesOpen[k]?"true":"false");fb.onclick=function(){recFilesOpen[k]=!recFilesOpen[k];recRender();};act.appendChild(fb);
+  tr.appendChild(act);tb.appendChild(tr);
+  if(recFilesOpen[k])r.segs.forEach(function(e){
+   var fr=recEl("tr","rec-file"+(on?" on":"")),nm=recEl("td","rc-fname",e.name);nm.colSpan=3;fr.appendChild(nm);
+   fr.appendChild(recEl("td","num",String(e.rows)));fr.appendChild(recEl("td","num",recSize(e.bytes)));
+   var fa=recEl("td","rc-act");fa.colSpan=2;
+   if(e.finalized){var bd=recEl("button","btn xs",t("seglist.dl"));bd.onclick=function(){window.heavyDownload("/api/waterfall/segment?name="+encodeURIComponent(e.name),e.name).catch(function(err){lg(String(err));});};fa.appendChild(bd);}
+   else fa.appendChild(recEl("span","rc-dim",t("seglist.open")));
+   fr.appendChild(fa);tb.appendChild(fr);
   });
-  d.open=!!recFilesOpen[k];d.ontoggle=function(){recFilesOpen[k]=d.open;};
-  act.appendChild(d);c.appendChild(act);list.appendChild(c);
  });
- box.textContent="";
+ table.appendChild(tb);wrap.appendChild(table);box.textContent="";
  var miss=recOpen?wfrMissing(recOpen,recLoaded):0,note=[];
  if(recOpen&&!recBusy&&(recErr||miss>0))note.push(tfmt("rec.partial",miss)+(recErr?" ("+recErr+")":""));
  if(recOpen&&recEvery>1)note.push(tfmt("rec.thin",recEvery));
  if(recG&&recG.lost)note.push(tfmt("rec.lost",recG.lost));
  if(note.length){var nd=document.createElement("div");nd.className="recnote";nd.textContent=note.join(" · ");box.appendChild(nd);}
- box.appendChild(list);
+ box.appendChild(wrap);
 }
 document.getElementById("bRecLive").onclick=function(){var cur=recList.length?recList[recList.length-1]:null;if(cur&&!cur.legacy){recFollow=true;recOpenRec(cur);}};
 document.getElementById("bRecFit").onclick=function(){recFit=!recFit;viewBottom=-1;recRebuild();};
