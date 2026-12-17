@@ -9,7 +9,7 @@ function ok(name, cond) { if (cond) console.log("ok   " + name); else { console.
 const h = page.match(/\/\*WFH-MATH-BEGIN[\s\S]*?WFH-MATH-END\*\//), r = page.match(/\/\*WFR-MATH-BEGIN[\s\S]*?WFR-MATH-END\*\//);
 ok("блоки WFH-MATH и WFR-MATH найдены", !!(h && r));
 if (!h || !r) { console.log("FAILED: " + failed); process.exit(1); }
-const M = new Function(h[0] + "\n" + r[0] + "; return {wfrGroup,wfrStart,wfrGridNew,wfrSlot,wfrAdd,wfrView,wfrTicks,wfrRange,wfrLoadSeg,wfrRowAt,wfBright,wfBrightInv,wfrMerge,wfrEvery,wfrMissing,wfrSame};")();
+const M = new Function(h[0] + "\n" + r[0] + "; return {wfrGroup,wfrStart,wfrGridNew,wfrSlot,wfrAdd,wfrView,wfrTicks,wfrRange,wfrLoadSeg,wfrRowAt,wfBright,wfBrightInv,wfrMerge,wfrEvery,wfrMissing,wfrSame,wfrIsLive};")();
 const segs = fx.segments, rowsOf = (idx) => fx.rows[idx] || [];
 function grid(rec) { const G = M.wfrGridNew(rec); for (const e of rec.segs) for (const x of rowsOf(e.idx)) M.wfrAdd(G, x[0], x[1], new Float64Array([x[4]])); return G; }
 
@@ -146,5 +146,17 @@ ok("страница: список записей — wfrGroup, строки з�
 ok("страница: в режиме записи WS-строки не дописываются в экран", /if\(!recView\)pushRow\(u16\);/.test(page));
 ok("страница: дочитывается только открытая текущая запись (прошлая не прыгает)", /if\(recBusy\|\|!recOpen\|\|!wfrSame\(r,recOpen\)\)return;/.test(page));
 ok("страница: paintHeat, drawCursor, mousemove и оверлей — одна формула wfrRowAt", (page.match(/wfrRowAt\(/g) || []).length >= 6);
+// 9. Список записей — ниже среза спектра, карточками
+const iSlc = page.indexOf('<canvas id="slc"'), iList = page.indexOf('<div id="segList"'), iOfl = page.indexOf('id="oflCard"'), iWf = page.indexOf('<canvas id="wf"');
+ok(`страница: список записей ниже водопада и среза спектра, выше выгрузки (wf ${iWf}, срез ${iSlc}, список ${iList}, выгрузка ${iOfl})`, iWf > 0 && iSlc > iWf && iList > iSlc && iOfl > iList && page.split('id="segList"').length === 2);
+ok("страница: записи — карточки (rec-card, бейдж состояния, выбранная подсвечена), не таблица", /recEl\("div","rec-card"\+\(wfrSame\(r,recOpen\)\?" on":""\)\)/.test(page) && /"badge "\+\(r\.running\?"run":"done"\)/.test(page) && !/className="seglist"/.test(page));
+const L = [{segs: [{idx: 1}]}, {segs: [{idx: 2}]}, {segs: [{idx: 3}], legacy: true}];
+ok("«к текущей записи»: видна, только когда показана не последняя запись", M.wfrIsLive(L.slice(0, 2), L[1]) === true && M.wfrIsLive(L.slice(0, 2), L[0]) === false && M.wfrIsLive(L.slice(0, 2), null) === true && M.wfrIsLive(L, L[0]) === true);
+ok("страница: кнопка «к текущей записи» скрыта по wfrIsLive и открывает последнюю запись с дочиткой (recFollow)", /bl\.hidden=wfrIsLive\(recList,recOpen\)/.test(page) && /getElementById\("bRecLive"\)\.onclick=function\(\)\{var cur=recList\.length\?recList\[recList\.length-1\]:null;if\(cur&&!cur\.legacy\)\{recFollow=true;recOpenRec\(cur\);\}\};/.test(page) && /id="bRecLive" hidden/.test(page));
+ok("страница: у показанной записи вместо «открыть» — «показана»", /if\(wfrSame\(r,recOpen\)\)act\.appendChild\(recEl\("span","badge on",t\("rec\.shown"\)\)\);else\{/.test(page));
+const iRow = page.indexOf('<div id="wf-row">'), iTax = page.indexOf('<canvas id="tax"'), iWrap = page.indexOf('<div id="wrap-wf">');
+const dta = (page.match(/function drawTimeAxis\(\)\{[\s\S]*?\n\}/) || [""])[0];
+ok(`страница: шкала времени — отдельная колонка #tax слева от картинки, подписи не на водопаде (ряд ${iRow}, колонка ${iTax}, картинка ${iWrap})`, iRow > 0 && iTax > iRow && iWrap > iTax && dta.length > 0 && /getElementById\("tax"\)/.test(dta) && !/\bg\.|curx\.|fillRect/.test(dta) && /\n drawTimeAxis\(\);/.test(page) && !/drawTimeAxis\(g/.test(page));
+ok("страница: размер в КБ/МБ, дата кратко", /function recSize\(b\)/.test(page) && /function recShortDate\(s\)/.test(page) && /"rec\.mb":"МБ"/.test(page) && /"rec\.mb":"MB"/.test(page));
 if (failed) { console.log("FAILED: " + failed); process.exit(1); }
 console.log("ALL PASSED");
