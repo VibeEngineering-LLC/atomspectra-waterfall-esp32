@@ -263,7 +263,7 @@ int main(int argc, char **argv)
             q.ctx       = &ctx;
             /* q.pin / q.unpin already NULL from memset */
 
-            uint32_t got = wf_hist_seg(&q, idx, skip);
+            uint32_t got = wf_hist_seg(&q, idx, skip, 1);
             fclose(hf);
 
             printf("hist %05" PRIu32 " skip=%" PRIu32 " rows=%" PRIu32 "\n",

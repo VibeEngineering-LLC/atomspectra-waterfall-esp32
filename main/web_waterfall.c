@@ -522,7 +522,7 @@ static esp_err_t h_history(httpd_req_t *req) {
     /* 2. Parse "rows" query param; default 256, clamp 1..256 */
     uint32_t want = 256;
     bool seg_mode = false;          /* 1.2.45: ?seg=<idx>&skip=<k>: rows of ONE segment (record view) */
-    uint32_t seg_idx = 0, seg_skip = 0;
+    uint32_t seg_idx = 0, seg_skip = 0, seg_every = 1;   /* every=<n>: every n-th row (audit F5) */
     char qs[64];
     if (httpd_req_get_url_query_str(req, qs, sizeof(qs)) == ESP_OK) {
         char qv[12];
@@ -537,9 +537,9 @@ static esp_err_t h_history(httpd_req_t *req) {
         }
         if (httpd_query_key_value(qs, "skip", qv, sizeof(qv)) == ESP_OK)
             seg_skip = strtoul(qv, NULL, 10);
+        if (httpd_query_key_value(qs, "every", qv, sizeof(qv)) == ESP_OK)
+            seg_every = strtoul(qv, NULL, 10);
     }
-
-
     /* 3. "rows" is already the flash-row count the page still needs (it asks 256 minus
      * the rows /window gave it); ring rows are excluded below by skip_ring, so they are
      * not subtracted here a second time (release gate P2-1). */
@@ -631,7 +631,7 @@ static esp_err_t h_history(httpd_req_t *req) {
     if (want > 0) {
         if (seg_mode) {
             q.skip_ring = false;   /* a record shows every row of its segments, ring rows included */
-            wf_hist_seg(&q, seg_idx, seg_skip);
+            wf_hist_seg(&q, seg_idx, seg_skip, seg_every);
         } else {
             wf_hist_run(&q, segs, (uint32_t)n, NULL);
         }

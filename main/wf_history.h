@@ -164,11 +164,32 @@ static inline uint32_t wf_hist_run(const wf_hist_req_t *q, const wf_hist_seg_t *
     return emitted;
 }
 
-/* 1.2.45: rows [skip, skip + q->want) of ONE segment, oldest first, every readable row (no ring
- * filter): the page reads a whole record segment by segment, at most 256 rows per request.
- * A damaged suffix ends the segment (the reader stops). Returns the number of rows emitted. */
-static inline uint32_t wf_hist_seg(const wf_hist_req_t *q, uint32_t idx, uint32_t skip)
+/* 1.2.45: where the last wf_hist_seg walk stopped (audit F4). The page reads the open segment again
+ * and again from the row it has; the reader checks every row it walks (CRC), so without this each
+ * read walked the segment from its first row. Only the httpd task calls wf_hist_seg; the point is
+ * used only for the same file (index and header CRC), at or before the asked row, inside the file. */
+typedef struct {
+    bool ok;
+    uint32_t idx, hdr_crc, at;   /* at = rows before pos */
+    long pos;
+    wf_v7_cursor_t c;
+    uint32_t walked;             /* rows walked by wf_hist_seg in total (host test) */
+} wf_hist_resume_t;
+
+static inline wf_hist_resume_t *wf_hist_resume(void)
 {
+    static wf_hist_resume_t r;
+    return &r;
+}
+
+/* 1.2.45: rows skip, skip + every, skip + 2 * every, ... of ONE segment (at most q->want), oldest
+ * first, every readable row (no ring filter): the page reads a whole record segment by segment,
+ * at most 256 rows per request; every > 1 thins a long record (audit F5), 0 means 1.
+ * A damaged suffix ends the segment (the reader stops). Returns the number of rows emitted. */
+static inline uint32_t wf_hist_seg(const wf_hist_req_t *q, uint32_t idx, uint32_t skip, uint32_t every)
+{
+    if (every == 0)
+        every = 1;
     if (q->pin && !q->pin(q->ctx, idx))
         return 0;
     wf_v7_cursor_t c;
@@ -178,14 +199,39 @@ static inline uint32_t wf_hist_seg(const wf_hist_req_t *q, uint32_t idx, uint32_
             q->unpin(q->ctx, idx);
         return 0;
     }
+    wf_hist_resume_t *rs = wf_hist_resume();
     uint32_t j = 0, sent = 0;
+    if (rs->ok && rs->idx == idx && rs->hdr_crc == c.hdr_crc && rs->at <= skip &&
+        rs->pos > 0 && (uint64_t)rs->pos <= c.size) {
+        if (fseek(f, rs->pos, SEEK_SET) != 0) {
+            rs->ok = false;
+            fclose(f);
+            if (q->unpin)
+                q->unpin(q->ctx, idx);
+            return 0;
+        }
+        uint64_t size = c.size;
+        c = rs->c;
+        c.size = size;
+        j = rs->at;
+    }
     wf_v7_record_t r;
     while (sent < q->want) {
-        bool skipped = j < skip;   /* skipped rows are walked without decoding the payload */
-        if (wf_v7_read_next(f, &c, skipped ? NULL : q->buf, skipped ? 0 : q->channels, &r) != 1)
+        bool take = j >= skip && (j - skip) % every == 0;   /* other rows are walked without decoding the payload */
+        if (wf_v7_read_next(f, &c, take ? q->buf : NULL, take ? q->channels : 0, &r) != 1)
             break;
         j++;
-        if (skipped)
+        rs->walked++;
+        long p = ftell(f);
+        rs->ok = p > 0;
+        if (rs->ok) {
+            rs->idx = idx;
+            rs->hdr_crc = c.hdr_crc;
+            rs->at = j;
+            rs->pos = p;
+            rs->c = c;
+        }
+        if (!take)
             continue;
         if (!q->emit(q->ctx, &r, q->buf))
             break;
