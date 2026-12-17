@@ -92,6 +92,9 @@ need spectrogram.c 1 'pub.step = wf_seg_info_open_step(&s_seg_info, s_seg_interv
 need spectrogram.c 1 'reg_set_info(s_seg_cur, &s_seg_info);   // F-A'   # finished segment: step from its rows, as the boot scan
 need spectrogram.c 1 'if (!s_seg_reg) {   /* second pass F-B'
 line spectrogram.c 1 'wf_seg_info_row(&out.info, row.end_ticks, row.duration_us, row.session, row.seq);'   # F-A: boot scan = rows only
+need spectrogram.c 1 'out.rid_ok = wf_seg_rid_parse(hb, hn, out.rid);'   # 1.2.45 record_id: boot scan reads the header
+need spectrogram.c 2 'reg_set_rid(idx, scan.rid_ok, scan.rid);'          # seg_reconcile and the rebuild
+need spectrogram.c 1 'reg_set_rid(idx, true, id);'                        # new segment: the id written into its header
 need spectrogram.c 1 'if (!s_seg_reg) {   /* audit F3: no registry - nothing to rebuild into */'
 need web_waterfall.c 1 'char buf[WF_STATUS_BUF];'
 need spectrogram.c 3 'unlink(WF_REF_FILE);'   # wf_ref_save (перед rename), restore, start

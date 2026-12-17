@@ -8,6 +8,7 @@
 #include "wf_seg_pin.h"         // #REC-12 (sweep-A): пин чтения HTTP-слоем (host-pure)
 #include "wf_room_plan.h"       // F02: годен ли замер свободного места (host-pure)
 #include "wf_seg_seq.h"         // P-042 (sweep-A): seg_seq = max(NVS, шапки flash) (host-pure)
+#include "wf_seg_rid.h"         // 1.2.45: record_id из шапки ASWF 7 для /segments (host-pure)
 #include "wf_seg_rebuild_range.h"  // М3: [g0,g1) для leftover после неудачной очистки (host-pure)
 #include "calib_export.h"
 #include "wf_ref_plan.h"        // #AUD-DUP1: опора первой строки после перезагрузки (host-pure)
@@ -229,6 +230,8 @@ static void reg_add(uint32_t idx, uint32_t seg_seq, int64_t started_at)
     s_seg_reg[i].t_first    = 0;
     s_seg_reg[i].t_last     = 0;
     s_seg_reg[i].step       = 0;
+    s_seg_reg[i].rid_ok     = 0;   // 1.2.45: record_id ставит reg_set_rid (открытие или шапка файла)
+    memset(s_seg_reg[i].record_id, 0, sizeof s_seg_reg[i].record_id);
 }
 // 1.2.45: сведения о записи (wf_seg_info.h) для списка записей страницы. Под LOCK.
 static void reg_set_info(uint32_t idx, const wf_seg_info_t *in)
@@ -240,6 +243,15 @@ static void reg_set_info(uint32_t idx, const wf_seg_info_t *in)
     s_seg_reg[i].t_first   = in->t_first;
     s_seg_reg[i].t_last    = in->t_last;
     s_seg_reg[i].step      = in->step;
+}
+// 1.2.45: record_id сегмента (шапка ASWF 7); ok=false — в списке null. Под LOCK.
+static void reg_set_rid(uint32_t idx, bool ok, const uint8_t id[16])
+{
+    int i = reg_find(idx);
+    if (i < 0) return;
+    s_seg_reg[i].rid_ok = ok ? 1 : 0;
+    if (ok) memcpy(s_seg_reg[i].record_id, id, 16);
+    else    memset(s_seg_reg[i].record_id, 0, 16);
 }
 
 // #FW-19 (sweep-A): начало диапазона строк сессии у только что открытого сегмента.
@@ -798,6 +810,7 @@ static bool seg_open_new(void)
 
     LOCK();
     reg_add(idx, s_seg_seq, started);
+    reg_set_rid(idx, true, id);   // 1.2.45: тот же id, что записан в шапку
     int ri = reg_find(idx);
     if (ri >= 0) s_seg_reg[ri].bytes = (uint32_t)s_v7.end;
     reg_set_range(idx, s_fs_flushed);
@@ -1129,6 +1142,8 @@ typedef struct {
     int64_t started;
     uint8_t format, clean;
     wf_seg_info_t info;   // 1.2.45: сведения о записи по строкам файла
+    bool rid_ok;          // 1.2.45: record_id из шапки ASWF 7
+    uint8_t rid[16];
 
 } seg_scan_t;
 static seg_scan_t seg_scan(FILE *f, uint32_t idx, uint32_t bytes)
@@ -1139,6 +1154,13 @@ static seg_scan_t seg_scan(FILE *f, uint32_t idx, uint32_t bytes)
     if (fread(sig, 1, sizeof sig, f) != sizeof sig) return out;
     if (!memcmp(sig, "ASW7", 4)) {
         out.format = 7; out.seq = idx; out.clean = WF6_CLEAN_FALSE;
+        {   /* 1.2.45: record_id from the header prefix + JSON; the reader below starts after the signature again */
+            uint8_t hb[WF_SEG_RID_PROBE];
+            rewind(f);
+            size_t hn = fread(hb, 1, sizeof hb, f);
+            out.rid_ok = wf_seg_rid_parse(hb, hn, out.rid);
+            if (fseek(f, 4, SEEK_SET) != 0) return out;
+        }
         wf_v7_cursor_t c;
         if (!wf_v7_read_open(f, &c)) return out;
         wf_v7_record_t row;
@@ -1205,6 +1227,7 @@ static void seg_reconcile(void)
                 s_seg_reg[ri].clean = scan.clean;
                 s_seg_reg[ri].fin_err = scan.clean == WF6_CLEAN_FALSE ? WF_FIN_NOT_FINALIZED : 0;
                 reg_set_info(idx, &scan.info);   // 1.2.45
+                reg_set_rid(idx, scan.rid_ok, scan.rid);
 
             }
             UNLOCK();
@@ -2054,6 +2077,7 @@ static void seg_rebuild_counters_from_disk(void)
             s_seg_reg[ri].clean = scan.clean;
             s_seg_reg[ri].fin_err = scan.clean == WF6_CLEAN_FALSE ? WF_FIN_NOT_FINALIZED : 0;
             reg_set_info(idx, &scan.info);   // 1.2.45 (F2): сведения о записи — из файла, не от прежнего сегмента слота
+            reg_set_rid(idx, scan.rid_ok, scan.rid);   // 1.2.45: record_id — из шапки файла, не от прежнего сегмента слота
         } else
             ESP_LOGW(TAG, "segment registry full");
         UNLOCK();
