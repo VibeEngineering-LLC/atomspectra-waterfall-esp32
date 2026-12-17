@@ -487,11 +487,19 @@ function wfhRowNo(gIdx,shift){return gIdx-shift;}
 function wfhLiveSec(gIdx,shift,startedAt,iv){return (startedAt>0?startedAt:0)+wfhRowNo(gIdx,shift)*iv;}
 /* slider value v = rows behind the newest -> viewBottom (-1 = live), floor of the window = baseIndex+wfhWin(n,h)-1 */
 function wfhSliderBottom(v,lastIdx,baseIndex,n,h){if(!(v>0))return -1;var lo=baseIndex+wfhWin(n,h)-1;var bottom=lastIdx-v;if(bottom<lo)bottom=lo;return bottom>=lastIdx?-1:bottom;}
+/* 1.2.45: brightness in counts/s. Row seconds: flash duration (dur>0), else the header interval seen when the row arrived (iv), else the current header interval (fb). */
+function wfRowSec(dur,iv,fb){return dur>0?dur:(iv>0?iv:(fb>0?fb:1));}
+/* log scale keeps the pre-1.2.45 curve of a 5-s row: log1p(counts)=log1p(cps*5); lin: K cancels */
+var WF_LOGK=5, WF_NORM_MIN=1/WF_LOGK;
+function wfBright(cps,gfac,norm,mode){return mode==="log"?Math.log1p(cps*gfac*WF_LOGK)/Math.log1p(norm*WF_LOGK):(cps*gfac)/norm;}
+function wfNormFmt(v){return v>=10?String(Math.round(v)):v.toFixed(2);}
 /*WFH-MATH-END*/
 var MAXROWS=2048;
 var rows=[];
 var baseIndex=0, idxShift=0;
 var rowTs=[], rowDur=[];   // 1.2.44: per-row end time (unix s) and duration (s) for flash-history rows; 0 = live ring row
+var rowIv=[];   // 1.2.45: header interval (s) when a ring/live row arrived; 0 for flash-history rows (their seconds = rowDur)
+function rowSec(li){return wfRowSec(rowDur[li],rowIv[li],intervalSec);}
 var calib=null, serial="", intervalSec=5, startedAt=0;
 /* #AWF-12b F2 (release-gate-1.2.28-code.md): единый признак "калибровка
    задана" — см. web/index.html (та же логика, продублирована — страницы
@@ -602,7 +610,7 @@ function nucAny(){for(var k in nucShow){if(nucShow[k])return true;}return false;
 var nucVis=(function(){try{return localStorage.getItem("aswf-nuc-vis")!=="0";}catch(e){return true;}})();
 function syncNucBtn(){var b=document.getElementById("bNuc");if(!b)return;b.textContent=t("btn.lines")+": "+(nucVis?t("st.on"):t("st.off"));b.style.opacity=nucVis?"":"0.55";}
 
-var normMax=64, drawSeq=0;
+var normMax=64/WF_LOGK, drawSeq=0;   // 1.2.45: counts/s
 function rowMax(r){var m=0;for(var i=chLo;i<chHi&&i<r.length;i++){if(r[i]>m)m=r[i];}return m;}
 
 /* #AWF-UI-5: заливка спектрограммы в контекст w×h: строка буфера = 1 пиксель по высоте (y -> bottom-y), ниже буфера тёмное; нормировка — текущая normMax */
@@ -619,13 +627,11 @@ function paintHeat(ctx,w,h,bottom){
    for(var x=0;x<w;x++){var o=off+x*4;data[o]=8;data[o+1]=10;data[o+2]=8;data[o+3]=255;}
    continue;
   }
-  var row=rows[li];
+  var row=rows[li], rs=rowSec(li);
   for(var x=0;x<w;x++){
    var c=chLo+Math.floor(x/w*span);
    var v=(c>=0&&c<row.length)?row[c]:0;
-   var t;
-   if(scaleMode==="log"){t=Math.log1p(v*gfac)/Math.log1p(normMax);}
-   else{t=(v*gfac)/normMax;}
+   var t=wfBright(v/rs,gfac,normMax,scaleMode);
    var col=cmap(t);
    var o=off+x*4;
    data[o]=col[0]|0;data[o+1]=col[1]|0;data[o+2]=col[2]|0;data[o+3]=255;
@@ -638,14 +644,14 @@ function draw(){
  drawSeq++;   // #AWF-UI-6 №2: версия кадра для кэша bitmap оверлея
  var lastIdx=baseIndex+rows.length-1;
  var bottom=(viewBottom<0)?lastIdx:viewBottom;
- var seenMax=1;
+ var seenMax=WF_NORM_MIN;
  for(var y=0;y<WFHd;y++){
   var gIdx=bottom-y;
   var li=gIdx-baseIndex;
   if(li<0||li>=rows.length)continue;
-  var rm=rowMax(rows[li]); if(rm>seenMax)seenMax=rm;
+  var rm=rowMax(rows[li])/rowSec(li); if(rm>seenMax)seenMax=rm;
  }
- normMax=normMax*0.7+seenMax*0.3; if(normMax<1)normMax=1;
+ normMax=normMax*0.7+seenMax*0.3; if(normMax<WF_NORM_MIN)normMax=WF_NORM_MIN;
  paintHeat(wfx,WFW,WFHd,bottom);
  drawAxis();
  drawNuclidesWF();
@@ -894,7 +900,8 @@ function updHud(bottom,lastIdx){
  var tail=(viewBottom<0)?t("hud.live"):("−"+behind);
  document.getElementById("hud").textContent=
   t("hud.rows")+" "+total+"   "+t("hud.bottom")+" #"+(bottom<0?0:bottom)+" ["+tail+"]\n"+
-  t("hud.norm")+" "+Math.round(normMax)+"   "+t("hud.x")+" "+chLo+"…"+chHi;
+  t("hud.norm")+" "+wfNormFmt(normMax)+" cps"
++"   "+t("hud.x")+" "+chLo+"…"+chHi;
 }
 
 wf.parentNode.addEventListener("mousemove",function(e){
@@ -921,10 +928,10 @@ wf.parentNode.addEventListener("mousemove",function(e){
 wf.parentNode.addEventListener("mouseleave",function(){slcHoverLi=-1;slcCursorCh=-1;cursorY=-1;slcCursorInDark=false;draw();});
 
 function pushRow(u16){
- rows.push(u16);rowTs.push(0);rowDur.push(0);
- if(rows.length>MAXROWS){rows.shift();rowTs.shift();rowDur.shift();baseIndex++;}
+ rows.push(u16);rowTs.push(0);rowDur.push(0);rowIv.push(intervalSec);
+ if(rows.length>MAXROWS){rows.shift();rowTs.shift();rowDur.shift();rowIv.shift();baseIndex++;}
 }
-function clearRows(){rows=[];rowTs=[];rowDur=[];baseIndex=0;idxShift=0;viewBottom=-1;normMax=64;}
+function clearRows(){rows=[];rowTs=[];rowDur=[];rowIv=[];baseIndex=0;idxShift=0;viewBottom=-1;normMax=64/WF_LOGK;}
 
 /* #PERF-3: rAF coalesce — at most one full HiDPI draw() per display frame */
 var drawDirty=false, drawRaf=0;
@@ -953,7 +960,8 @@ async function backfill(){
   clearRows(); baseIndex=first;
   var base=20;
   for(var i=0;i<nr;i++){
-   rows.push(new Uint16Array(ab.slice(base+i*ch*2, base+(i+1)*ch*2)));rowTs.push(0);rowDur.push(0);
+   rows.push(new Uint16Array(ab.slice(base+i*ch*2, base+(i+1)*ch*2)));rowTs.push(0);rowDur.push(0);rowIv.push(intervalSec);
+
   }
   lg(tfmt("log.backfill",nr,first));
   await backfillHistory(256-nr);   // 1.2.44: after reboot/OTA the ring is empty, older rows come from flash
@@ -1062,6 +1070,7 @@ async function backfillHistory(want){
     rows=hr.concat(rows);
     rowTs=ht.concat(rowTs);
     rowDur=hd.concat(rowDur);
+    rowIv=hd.map(function(){return 0;}).concat(rowIv);   // 1.2.45: flash rows carry their own duration
     var pp=wfhPrepend(baseIndex,hr.length);baseIndex=pp.b;idxShift+=pp.shift;if(viewBottom>=0)viewBottom+=pp.shift;// P2-2: indices stay >=0; F2: shown number/time subtract idxShift
     lg(tfmt("log.history",hr.length));
     scheduleDraw();
@@ -1901,7 +1910,8 @@ window.openZoomOverlay=function(sourcesFn,opts){
     var c=chLo+Math.floor(fx*span);
     var row=rows[li];
     var cnt=(c<row.length)?row[c]:0;
-    var rt=rowTs[li]||0, rd=rowDur[li]||intervalSec;
+    var rt=rowTs[li]||0, rd=rowSec(li);
+
     var cps=(rd>0)?(cnt/rd):0;
     var eStr=calib?(ch2kev(c).toFixed(1)+" "+t("opt.kev")):("ch "+c);
     var tStr;

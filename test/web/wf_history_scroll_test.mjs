@@ -30,6 +30,7 @@ const ctx = {
   rows: [],
   rowTs: [],
   rowDur: [],
+  rowIv: [],
   baseIndex: 0,
   idxShift: 0,
   viewBottom: -1,
