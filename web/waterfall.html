@@ -482,12 +482,15 @@ function wfZoomLayout(W,H,iw,ih,sw,sh,k){var gap=sw>0?10:0,Wd=iw/k,totH=ih/k,slc
 function wfAxisNum(v){var r=Math.round(v),a=Math.abs(r).toString().replace(/(\d)(?=(\d{3})+$)/g,"$1 ");return r<0?"−"+a:a;}
 /* P2-2: prepend k history rows before rows[0]: the new baseIndex never goes below 0, because viewBottom<0 means LIVE; shift must be added to every stored absolute index (viewBottom>=0) */
 function wfhPrepend(baseIndex,k){var b=baseIndex-k;return b<0?{b:0,shift:-b}:{b:b,shift:0};}
+/* F2: idxShift = sum of wfhPrepend shifts; true record number of a row = gIdx-idxShift; live-row time = startedAt (0 -> elapsed) + number*interval */
+function wfhRowNo(gIdx,shift){return gIdx-shift;}
+function wfhLiveSec(gIdx,shift,startedAt,iv){return (startedAt>0?startedAt:0)+wfhRowNo(gIdx,shift)*iv;}
 /* slider value v = rows behind the newest -> viewBottom (-1 = live), floor of the window = baseIndex+wfhWin(n,h)-1 */
 function wfhSliderBottom(v,lastIdx,baseIndex,n,h){if(!(v>0))return -1;var lo=baseIndex+wfhWin(n,h)-1;var bottom=lastIdx-v;if(bottom<lo)bottom=lo;return bottom>=lastIdx?-1:bottom;}
 /*WFH-MATH-END*/
 var MAXROWS=2048;
 var rows=[];
-var baseIndex=0;
+var baseIndex=0, idxShift=0;
 var rowTs=[], rowDur=[];   // 1.2.44: per-row end time (unix s) and duration (s) for flash-history rows; 0 = live ring row
 var calib=null, serial="", intervalSec=5, startedAt=0;
 /* #AWF-12b F2 (release-gate-1.2.28-code.md): единый признак "калибровка
@@ -720,7 +723,7 @@ function drawCursor(){
  if(inRow){   // #UI-39: +номер строки и смещение «от сейчас» — паритет с полноэкранным readout
   var gIdx=li+baseIndex, behind=lastIdx-gIdx; if(behind<0)behind=0;
   var agoStr=(behind<=0)?t("hud.live"):("−"+Math.floor(behind*intervalSec/60)+"m "+(behind*intervalSec%60)+"s");
-  lbl+="   #"+gIdx+" · "+agoStr;
+  lbl+="   #"+wfhRowNo(gIdx,idxShift)+" · "+agoStr;
  }
  curx.font="11px ui-monospace,monospace";
  var tw=curx.measureText(lbl).width+10;
@@ -851,11 +854,11 @@ function drawSlice(){
  // подписи
  var tail;
  if(emptyFallback){
-  tail=tfmt("slc.empty_fallback", baseIndex+liReq, baseIndex+liFallback);
+  tail=tfmt("slc.empty_fallback", wfhRowNo(baseIndex+liReq,idxShift), wfhRowNo(baseIndex+liFallback,idxShift));
  } else if(liReq>=0){
-  tail=t("slc.cursor_prefix")+(baseIndex+liReq);
+  tail=t("slc.cursor_prefix")+wfhRowNo(baseIndex+liReq,idxShift);
  } else {
-  tail=t("slc.live_prefix")+(baseIndex+li);
+  tail=t("slc.live_prefix")+wfhRowNo(baseIndex+li,idxShift);
  }
  info.textContent=tail+"  ·  max="+mx;
  slcx.fillStyle="#6b756a"; slcx.font="10px ui-monospace,monospace"; slcx.textAlign="left";
@@ -921,7 +924,7 @@ function pushRow(u16){
  rows.push(u16);rowTs.push(0);rowDur.push(0);
  if(rows.length>MAXROWS){rows.shift();rowTs.shift();rowDur.shift();baseIndex++;}
 }
-function clearRows(){rows=[];rowTs=[];rowDur=[];baseIndex=0;viewBottom=-1;normMax=64;}
+function clearRows(){rows=[];rowTs=[];rowDur=[];baseIndex=0;idxShift=0;viewBottom=-1;normMax=64;}
 
 /* #PERF-3: rAF coalesce — at most one full HiDPI draw() per display frame */
 var drawDirty=false, drawRaf=0;
@@ -1059,7 +1062,7 @@ async function backfillHistory(want){
     rows=hr.concat(rows);
     rowTs=ht.concat(rowTs);
     rowDur=hd.concat(rowDur);
-    var pp=wfhPrepend(baseIndex,hr.length);baseIndex=pp.b;if(viewBottom>=0)viewBottom+=pp.shift;// P2-2: indices stay >=0
+    var pp=wfhPrepend(baseIndex,hr.length);baseIndex=pp.b;idxShift+=pp.shift;if(viewBottom>=0)viewBottom+=pp.shift;// P2-2: indices stay >=0; F2: shown number/time subtract idxShift
     lg(tfmt("log.history",hr.length));
     scheduleDraw();
     return hr.length;
@@ -1903,8 +1906,8 @@ window.openZoomOverlay=function(sourcesFn,opts){
     var eStr=calib?(ch2kev(c).toFixed(1)+" "+t("opt.kev")):("ch "+c);
     var tStr;
     if(rt>0){tStr=fmtTimeOfDay(new Date(rt*1000));}
-    else if(startedAt>0){tStr=fmtTimeOfDay(new Date((startedAt+gIdx*intervalSec)*1000));}
-    else{var es=gIdx*intervalSec;tStr="+"+Math.floor(es/60)+"m "+(es%60)+"s";}
+    else if(startedAt>0){tStr=fmtTimeOfDay(new Date(wfhLiveSec(gIdx,idxShift,startedAt,intervalSec)*1000));}
+    else{var es=wfhLiveSec(gIdx,idxShift,0,intervalSec);tStr="+"+Math.floor(es/60)+"m "+(es%60)+"s";}
     return "CPS "+cps.toFixed(2)+"\nE "+eStr+"\nt "+tStr;
    }
   });

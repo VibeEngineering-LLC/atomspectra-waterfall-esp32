@@ -9,7 +9,7 @@ const ok = (name, c) => { console.log((c ? "OK   " : "FAIL ") + name); if (!c) f
 // ── Extract WFH-MATH helper block ──────────────────────────────────────────
 const blk = page.match(/\/\*WFH-MATH-BEGIN[\s\S]*?WFH-MATH-END\*\//);
 if (!blk) { console.log("FAIL WFH-MATH block not found"); process.exit(1); }
-const M = new Function(blk[0] + "; return {wfhWin,wfhSliderBottom,wfhPrepend};")();
+const M = new Function(blk[0] + "; return {wfhWin,wfhSliderBottom,wfhPrepend,wfhRowNo,wfhLiveSec};")();
 ok("wfhWin is a function", typeof M.wfhWin === "function");
 ok("wfhSliderBottom is a function", typeof M.wfhSliderBottom === "function");
 ok("wfhPrepend is a function", typeof M.wfhPrepend === "function");
@@ -31,6 +31,7 @@ const ctx = {
   rowTs: [],
   rowDur: [],
   baseIndex: 0,
+  idxShift: 0,
   viewBottom: -1,
   lg: () => {},
   t: (k) => k,
@@ -87,6 +88,7 @@ async function scenario(first, nr) {
   ctx.rowTs = new Array(nr).fill(0);
   ctx.rowDur = new Array(nr).fill(0);
   ctx.baseIndex = first;
+  ctx.idxShift = 0;
   ctx.viewBottom = -1;
   ctx.CH = 4;
   ctx.lastUrl = "";
@@ -142,6 +144,26 @@ ok(`scenario(5,120): url contains rows=136 (got ${r.url})`, r.url.includes("rows
   await fn(136);
   ok(`shift(5,120→136): viewBottom>=0 (got ${ctx.viewBottom})`, ctx.viewBottom >= 0);
   ok(`shift(5,120→136): row preserved at viewBottom`, ctx.rows[ctx.viewBottom - ctx.baseIndex] === keep);
+}
+
+// ── Check 5b (F2): live-row number and time survive the history prepend ───
+{
+  const T0 = 1700000000, IV = 600;
+  const rowT = (r) => { const li = ctx.rows.indexOf(r), g = ctx.baseIndex + li; return { no: M.wfhRowNo(g, ctx.idxShift), t: M.wfhLiveSec(g, ctx.idxShift, T0, IV) }; };
+  for (const [first, nr] of [[0, 1], [40, 40], [5, 120]]) {
+    ctx.rows = Array.from({ length: nr }, () => new Uint16Array(4));
+    ctx.rowTs = new Array(nr).fill(0); ctx.rowDur = new Array(nr).fill(0);
+    ctx.baseIndex = first; ctx.idxShift = 0; ctx.viewBottom = -1; ctx.CH = 4;
+    const live = ctx.rows[0], before = rowT(live);
+    await fn(256 - nr);
+    const after = rowT(live);
+    ok(`F2(${first},${nr}): live row number ${before.no} kept (got ${after.no})`, after.no === first && before.no === first);
+    ok(`F2(${first},${nr}): live row time kept (shift ${after.t - before.t} s)`, after.t === T0 + first * IV && before.t === after.t);
+    ok(`F2(${first},${nr}): elapsed form kept`, M.wfhLiveSec(ctx.baseIndex + ctx.rows.indexOf(live), ctx.idxShift, 0, IV) === first * IV);
+  }
+  ok("F2: readout uses wfhLiveSec with idxShift", /wfhLiveSec\(gIdx,idxShift,startedAt,intervalSec\)/.test(page) && /wfhLiveSec\(gIdx,idxShift,0,intervalSec\)/.test(page));
+  ok("F2: HUD and slice numbers use wfhRowNo", /#"\+wfhRowNo\(gIdx,idxShift\)/.test(page) && (page.match(/wfhRowNo\(baseIndex\+li\w*,idxShift\)/g) || []).length === 4);
+  ok("F2: clearRows resets idxShift", /function clearRows\(\)\{[^}]*idxShift=0/.test(page));
 }
 
 // ── Check 6: wfhPrepend pure helper ─────────────────────────────────────────
