@@ -1,8 +1,10 @@
 # AtomSpectra «Водопад» · Waveshare ESP32-S3-ETH
 
-Для первой установки по USB используйте **[прошивальщик AtomSpectra для Windows](https://github.com/VibeEngineering-LLC/atomspectra-waterfall-esp32-flasher/releases)**. Выберите проект **AtomSpectra · Waveshare ESP32-S3-ETH**. Программа сама скачает полный образ и проверит SHA-256.
+[Скачать прошивальщик 0.8.1 для Windows x64](https://github.com/VibeEngineering-LLC/atomspectra-waterfall-esp32-flasher/releases/download/v0.8.1/atomspectra-waterfall-esp32-flasher-0.8.1.exe) · [Описание и SHA-256](https://github.com/VibeEngineering-LLC/atomspectra-waterfall-esp32-flasher/releases/tag/v0.8.1)
 
-> Профиль Waveshare добавлен в сборку **0.8.1**. В опубликованной версии **0.7.3** его нет. Если профиля нет в списке, не выбирайте общий проект ESP32-S3. Дождитесь выпуска с поддержкой Waveshare или воспользуйтесь резервным способом в конце инструкции.
+Для первой установки по USB запустите **AtomSpectra Flasher 0.8.1**. В поле **Проект** выберите **AtomSpectra · Waveshare ESP32-S3-ETH**. Программа сама скачает полный образ и проверит SHA-256.
+
+> Если в списке нет Waveshare, установите версию 0.8.1 по ссылке выше. Общий профиль ESP32-S3 для этой платы не подходит.
 
 **1.2.45-ws-s3-eth-sd6** · [Руководство Waveshare](https://www.waveshare.com/wiki/ESP32-S3-ETH) · [Документация](https://docs.waveshare.com/ESP32-S3-ETH) · [Плата и фотографии](https://www.waveshare.com/esp32-s3-eth.htm)
 
