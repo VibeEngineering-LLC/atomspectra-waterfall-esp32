@@ -120,7 +120,7 @@ void wifi_manager_try_return_to_sta(void);
 // (диагностика зависаний — живой тест 25.09, застревание 10+ мин без следа).
 const char *wifi_manager_return_block_reason(void);
 
-void web_server_init(void);
+bool web_server_init(void);
 // N1 (ревью-2): активность — метка ПОСЛЕДНЕГО пользовательского запроса, не
 // состояние сокета (main/http_activity_plan.h; упрощено из F1 socket-модели,
 // которая держала плату в Field AP вечно при зомби-сокете). threshold_ms —

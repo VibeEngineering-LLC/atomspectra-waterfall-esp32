@@ -1,5 +1,8 @@
 # Installing the AtomSpectra ESP32 Gateway
 
+> **Waveshare ESP32-S3-ETH sd6** · [Board-specific images and installation (RU)](docs/WAVESHARE-S3-ETH.md). Use the Waveshare images only. The generic guide below covers the base release.
+
+
 [🇷🇺 Русская версия](INSTALL.md) · **🇬🇧 English**
 
 Step-by-step guide: from a bare board to a working spectrum in your browser.

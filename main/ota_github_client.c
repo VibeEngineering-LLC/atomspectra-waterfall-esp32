@@ -1,3 +1,4 @@
+#include "lan.h"
 // AWF-5: обновление прошивки с GitHub. См. main/ota_github_client.h.
 #include "ota_github_client.h"
 #include "ota_github_version.h"
@@ -259,7 +260,7 @@ esp_err_t ota_gh_check(char *out_json, size_t out_cap)
     if (have_cur) fmt_version(&cur, cur_str, sizeof(cur_str));
     else snprintf(cur_str, sizeof(cur_str), "?");
 
-    if (!wifi_is_connected()) {
+    if (!(wifi_is_connected() || lan_online())) {
         snprintf(out_json, out_cap,
             "{\"current\":\"%s\",\"latest\":\"\",\"newer\":false,"
             "\"installable\":false,\"reason\":\"no_internet\",\"html_url\":\"\"}", cur_str);
@@ -409,7 +410,7 @@ static int ota_gh_dl_reopen_cb(void *p)
 static void ota_gh_dl_wait_cb(void *p, int attempt)
 {
     (void)p;
-    for (int i = 0; i < 60 && !wifi_is_connected(); ++i) {
+    for (int i = 0; i < 60 && !(wifi_is_connected() || lan_online()); ++i) {
         vTaskDelay(pdMS_TO_TICKS(500)); /* до 30 с ждать Wi-Fi */
     }
     vTaskDelay(pdMS_TO_TICKS(ota_gh_dl_backoff_ms(attempt)));

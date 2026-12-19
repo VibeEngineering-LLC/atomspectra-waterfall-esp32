@@ -1,3 +1,4 @@
+#include "lan.h"
 #include "atomspectra.h"
 #include "spectrogram.h"   // #FW-55 (P-016): spectrogram_prepare_reboot()
 #include "wifi_reconnect_plan.h"  // AWF-2a (#1): расписание пауз реконнекта
@@ -460,7 +461,7 @@ static void fallback_timer_cb(void *arg)
 {
     (void)arg;
     if (s_got_ip_this_boot) return;   // #AWF-WIFI-1 (W-4): IP уже была — таймер опоздал к GOT_IP
-    if (!wifi_is_connected()) {
+    if (!wifi_is_connected() && !lan_online()) {
         if (s_unverified) return_to_setup_and_reboot();   // #AWF-F1
         else set_fb_flag_and_reboot();
     }
@@ -572,9 +573,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
         if (s_disconnect_started_us == 0) s_disconnect_started_us = esp_timer_get_time();
         uint32_t elapsed_s = (uint32_t)((esp_timer_get_time() - s_disconnect_started_us) / 1000000);
         s_setup_auth_fails = wifi_setup_fail_bump(s_setup_auth_fails, reason);
-        if (wifi_setup_should_return(s_unverified, s_got_ip_this_boot, s_setup_auth_fails, elapsed_s)) {
+        if (!lan_online() && wifi_setup_should_return(s_unverified, s_got_ip_this_boot, s_setup_auth_fails, elapsed_s)) {
             return_to_setup_and_reboot();   // #AWF-F1
-        } else if (wifi_reconnect_should_fallback(ap_fallback_enabled(), s_got_ip_this_boot, elapsed_s)) {
+        } else if (!lan_online() && wifi_reconnect_should_fallback(ap_fallback_enabled(), s_got_ip_this_boot, elapsed_s)) {
             ESP_LOGE(TAG, "WiFi down %us (reason=%u) -> field AP", (unsigned)elapsed_s, (unsigned)reason);
             set_fb_flag_and_reboot();
         } else {

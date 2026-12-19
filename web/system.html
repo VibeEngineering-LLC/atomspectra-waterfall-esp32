@@ -134,6 +134,34 @@ header{ flex-wrap:wrap; gap:10px; padding:12px 12px; }
  .sys-main .fld input:not([type=checkbox]):not([type=radio]){ width:100%; }
  .sys-sec{ min-width:0; }
 }
+
+#sdPanel{font-size:13px;line-height:1.5;min-width:0}
+#sdPanel .mut,#sdInfo{font-size:12px;color:#a3afa3}
+#sdState{font-size:15px;font-weight:600}
+#sdBar{height:7px;margin:10px 0}
+.sdActions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:18px 0}
+#sdPanel .btn{width:auto;margin:0;padding:8px 13px;min-height:36px;line-height:18px;border-radius:6px;text-align:center;white-space:normal}
+#sdPanel .btn:disabled{opacity:.44;cursor:default;filter:none}
+#sdPanel .btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#sdPanel .btn:not(:disabled):hover{border-color:currentColor}
+#sdRing::before{content:"";display:inline-block;vertical-align:middle;width:26px;height:14px;border-radius:8px;background:radial-gradient(circle at 7px,#ddd 4px,transparent 5px),#495149;margin-right:8px}
+#sdRing[aria-checked=true]::before{background:radial-gradient(circle at 19px,#10211f 4px,transparent 5px),var(--accent)}
+#sdRefresh{margin-left:auto!important}
+#sdTable{margin-top:15px;border-top:1px solid var(--bd);font-size:12px}
+.sdRow{display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;gap:10px;align-items:center;padding:10px 0;border-bottom:1px solid var(--bd)}
+.sdRow a:first-child{overflow-wrap:anywhere}
+#sdPages{margin-top:12px}
+@media(max-width:920px){
+ .sdRow{grid-template-columns:minmax(0,1fr) auto auto}
+ .sdRow a:first-child{grid-column:1/-1}
+ #sdPanel .btn{min-height:42px;padding:10px}
+ #sdRefresh{margin-left:0!important}
+}
+@media(max-width:560px){
+ .sdActions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch}
+ #sdRing{grid-column:1/-1;grid-row:3}
+ #sdPanel .btn{padding:9px 6px;font-size:12px}
+}
 </style>
 </head>
 <body>
@@ -168,7 +196,8 @@ header{ flex-wrap:wrap; gap:10px; padding:12px 12px; }
 </div>
 <div class="sys-layout">
 <div class="sys-side" id="sys-side">
-<a href="#ov" class="sec-link" data-sec="ov"><span data-i18n="sec.ov">Обзор</span><small data-i18n="sec.ov.sub">плата · wifi · прибор</small></a>
+<a href="#ov" class="sec-link" data-sec="ov"><span data-i18n="sec.ov">Обзор</span><small data-i18n="sec.ov.sub">плата · сеть · прибор</small></a>
+<a href="#storage" class="sec-link" data-sec="storage"><span data-i18n="sec.storage">Хранилище</span><small>microSD</small></a>
 <a href="#net" class="sec-link" data-sec="net"><span data-i18n="sec.net">Сеть и время</span><small id="nh-net">—</small></a>
 <a href="#boot" class="sec-link" data-sec="boot"><span data-i18n="sec.boot">Старт платы</span><small id="nh-boot">—</small></a>
 <a href="#dose" class="sec-link" data-sec="dose"><span data-i18n="sec.dose">Мощность дозы</span><small id="nh-dose">—</small></a>
@@ -183,7 +212,7 @@ header{ flex-wrap:wrap; gap:10px; padding:12px 12px; }
 <div class="grid3">
 <section class="panel">
 <div class="ttl"><span style="color:var(--accent)">&#9636;</span> <span data-i18n="board.title">Плата</span></div>
-<div class="kv"><span data-i18n="esp.chip">Чип</span><span>ESP32-S3 N16R8</span></div>
+<div class="kv"><span data-i18n="esp.chip">Чип</span><span>Waveshare ESP32-S3-ETH (N16R8)</span></div>
 <div class="kv"><span data-i18n="esp.flashPsram">Flash / PSRAM</span><span data-i18n="esp.flashPsramVal">16 МБ / 8 МБ</span></div>
 <div class="kv"><span>ESP-IDF</span><span>v5.4</span></div>
 <div class="kv"><span data-i18n="esp.fw">Прошивка</span><span id="fw-ver">—</span></div>
@@ -204,13 +233,15 @@ header{ flex-wrap:wrap; gap:10px; padding:12px 12px; }
 </div>
 </section>
 <section class="panel">
-<div class="ttl"><span style="color:var(--accent)">&#8779;</span> WiFi</div>
-<div class="kv"><span data-i18n="wifi.state">Состояние</span><span id="wifi-state">—</span></div>
+<div class="ttl"><span style="color:var(--accent)">&#8779;</span> <span data-i18n="net.title">Сеть</span></div>
+<div class="kv"><span data-i18n="net.wifi">Состояние Wi-Fi</span><span id="wifi-state">—</span></div>
 <div class="kv"><span>SSID</span><span id="wifi-ssid">—</span></div>
-<div class="kv"><span>IP</span><span id="wifi-ip">—</span></div>
-<div class="kv"><span>RSSI</span><span id="wifi-rssi">—</span></div>
+<div class="kv"><span>Wi-Fi IP</span><span id="wifi-ip">—</span></div>
+<div class="kv"><span>LAN · W5500</span><span id="lan-short">—</span></div>
+<div class="kv"><span data-i18n="lan.main">Основной маршрут</span><span id="lan-route">—</span></div>
+<div class="kv"><span>Wi-Fi RSSI</span><span id="wifi-rssi">—</span></div>
 <div style="margin-top:12px">
-<div style="display:flex;justify-content:space-between;font-size:11px;color:#6b756a;margin-bottom:5px"><span data-i18n="wifi.signal">Уровень сигнала</span><span id="rssi-desc">—</span></div>
+<div style="display:flex;justify-content:space-between;font-size:11px;color:#6b756a;margin-bottom:5px"><span data-i18n="wifi.signal">Уровень сигнала Wi-Fi</span><span id="rssi-desc">—</span></div>
 <div class="bar"><i id="rssi-fi" style="width:0%;background:var(--accent)"></i></div>
 </div>
 </section>
@@ -240,9 +271,87 @@ header{ flex-wrap:wrap; gap:10px; padding:12px 12px; }
 </section>
 </div>
 
+<div class="sys-sec" id="sec-storage">
+<h2 class="sec-h" data-i18n="sec.storage">Хранилище</h2>
+<section class="panel" id="sdPanel">
+<div class="ttl">microSD</div>
+<div id="sdState" role="status">Проверяем карту…</div>
+<progress id="sdBar" max="100" value="0" style="width:100%;accent-color:#7cd899"></progress>
+<div id="sdInfo" class="mut"></div>
+<div class="sdActions">
+<button class="btn" id="sdMount">Подключить</button>
+<button class="btn" id="sdEject">Безопасно извлечь</button>
+<button class="btn" id="sdTest">Проверить запись</button>
+<button class="btn green" id="sdSnap">Снимок спектра</button>
+<button class="btn" id="sdRing" role="switch" aria-checked="false"></button>
+<button class="btn" id="sdRefresh">Обновить</button>
+</div>
+<div id="sdNote" role="status" style="color:#efb46a"></div>
+<div class="mut">Архив по датам UTC и сеансам. Сегменты ASWF появляются после закрытия. Снимок каждый час при наличии спектра. Телеметрия раз в минуту.</div>
+<div id="sdTable" style="overflow:auto;max-height:340px"></div>
+<div id="sdPages" hidden><button class="btn" id="sdPrev">Назад</button> <button class="btn" id="sdNext">Далее</button></div>
+</section>
+<script>
+(()=>{
+const el=id=>document.getElementById('sd'+id), size=b=>b>1048576?(b/1048576).toFixed(1)+' МиБ':Math.ceil(b/1024)+' КиБ';
+let offset=0,next=null,busy=false,ring=false;
+const states={mount_error:'Не удалось подключить карту. Проверьте карту и FAT32',ejected:'Карта отключена. Можно извлечь',spi_error:'Ошибка SPI',directory_error:'Архив недоступен',io_error:'Ошибка чтения карты',unmount_error:'Ошибка отключения. Не извлекайте карту'};
+async function load(action='',name=''){
+ if(busy)return;
+ busy=true;el('Panel').inert=true;
+ try{
+ if(action){
+ el('Note').textContent='Выполняется…';
+ const t=await(await fetch('/api/csrf-token',{cache:'no-store'})).json();
+ const res=await fetch('/api/storage?action='+action+'&name='+encodeURIComponent(name),{method:'POST',headers:{'X-CSRF-Token':t.token}});
+ const j=await res.json();
+ el('Note').textContent=j.ok?(action==='test'?'Запись и чтение 4096 байт проверены. Временный файл удалён.':'Готово'):(action==='snapshot'?'Не удалось записать снимок. Проверьте наличие спектра и свободное место.':'Не удалось выполнить операцию');
+ offset=0;
+ }
+ const r=await(await fetch('/api/storage?offset='+offset,{cache:'no-store'})).json();
+ const ready=r.state==='ready';
+ ring=r.ring;
+ el('State').textContent=(ready?'Свободно '+size(r.free)+' из '+size(r.total):((states[r.state]||r.state)+' · запись во внутреннюю Flash'))+(r.warning?' · '+r.warning:'');
+ el('Bar').value=r.total?100*(1-r.free/r.total):0;
+ el('Info').textContent='Скопировано за запуск: '+r.copied+' · Ошибок: '+r.errors+' · Запас записи: '+(r.remaining_s?'≈ '+(r.remaining_s/3600).toFixed(1)+' ч':'пока неизвестен');
+ el('Ring').textContent='Кольцевая запись';
+ for(const id of ['Test','Snap','Ring','Eject'])el(id).disabled=!ready;
+ el('Mount').hidden=ready;el('Eject').hidden=!ready;el('Ring').setAttribute('aria-checked',String(ring));
+ el('Table').replaceChildren();
+ for(const f of r.files||[]){
+ const row=document.createElement('div');row.className='sdRow';
+ const a=document.createElement('a');a.href='/api/storage?name='+encodeURIComponent(f.name);
+ a.textContent=f.name;a.style.color='#69cbd2';a.target='_blank';a.rel='noopener';
+ const dl=a.cloneNode();dl.className='btn';dl.textContent='Скачать';dl.download=f.name;dl.removeAttribute('target');
+ const del=document.createElement('button');del.className='btn red';del.textContent='Удалить';del.disabled=f.active;
+ del.onclick=()=>{if(confirm('Удалить с карты '+f.name+'?'))load('delete',f.name)};
+ row.append(a,size(f.bytes),dl,del);el('Table').append(row);
+ }
+ if(ready&&!el('Table').childElementCount)el('Table').textContent='Нет файлов';next=r.next;el('Pages').hidden=!offset&&next==null;el('Prev').disabled=!offset;el('Next').disabled=next==null;
+ }catch(e){el('Note').textContent='Хранилище не отвечает. Повторите запрос.'}
+ finally{busy=false;el('Panel').inert=false}
+}
+el('Prev').onclick=()=>{offset=Math.max(0,offset-24);load()};
+el('Next').onclick=()=>{offset=next;load()};
+el('Refresh').onclick=()=>load();
+el('Ring').onclick=()=>{if(ring||confirm('При нехватке места удалять старейшие закрытые файлы архива на этой карте? Режим действует до отключения карты или перезапуска.'))load(ring?'ring-off':'ring-on')};
+for(const [id,cmd] of Object.entries({Mount:'mount',Eject:'eject',Test:'test',Snap:'snapshot'}))el(id).onclick=()=>load(cmd);
+window.refreshStorage=()=>load();setInterval(()=>{if(!document.hidden&&document.getElementById('sec-storage').classList.contains('on'))load()},30000);
+})();
+</script>
+</div>
 <div class="sys-sec" id="sec-net">
 <h2 class="sec-h" data-i18n="sec.net">Сеть и время</h2>
 <div class="grid3">
+<section class="panel" id="lan-panel">
+<div class="ttl">Ethernet · W5500</div>
+<div class="kv"><span data-i18n="wifi.state">Состояние</span><span id="lan-state">—</span></div>
+<div class="kv"><span>LAN · DHCP</span><span id="lan-ip">—</span></div>
+<div class="kv"><span>Wi-Fi IP</span><span id="lan-wifi">—</span></div>
+<div class="kv"><span data-i18n="lan.main">Основной маршрут</span><span id="lan-active">—</span></div>
+<p class="mut" data-i18n="lan.tip">При потере LAN откройте адрес Wi-Fi. Уже открытые соединения потребуется восстановить.</p>
+<details><summary data-i18n="lan.events">События LAN · время с запуска</summary><div id="lan-log" style="white-space:pre-line;font-size:12px;margin-top:8px"></div></details>
+</section>
 <section class="panel" id="field-panel">
 <div class="ttl"><span style="color:var(--accent)">&#9788;</span> <span data-i18n="field.title">Полевой режим · Время</span></div>
 <div class="kv"><span data-i18n="field.mode">Режим сети</span><span id="net-mode">—</span></div>
@@ -454,7 +563,7 @@ var DICT={
   "bj.title":"Журнал перезапусков","bj.total":"Всего","bj.sum":"запусков: %1 · наработка: %2","bj.err":"журнал недоступен","bj.start":"Начало","bj.run":"Работала","bj.reason":"Причина старта","bj.noTime":"время неизвестно",
   "bj.r.POWERON":"включение питания","bj.r.EXT":"внешний сброс","bj.r.SW":"программная перезагрузка","bj.r.PANIC":"сбой программы","bj.r.INT_WDT":"сторожевой таймер (прерывания)","bj.r.TASK_WDT":"сторожевой таймер (задача)","bj.r.WDT":"сторожевой таймер","bj.r.DEEPSLEEP":"выход из сна","bj.r.BROWNOUT":"просадка питания",
   "esp.uptime":"Uptime","esp.freeHeap":"Free heap","esp.minHeap":"Min free heap",
-  "wifi.state":"Состояние","wifi.signal":"Уровень сигнала","wifi.reset":"Сбросить WiFi (режим настройки)",
+  "wifi.state":"Состояние","net.title":"Сеть","net.wifi":"Состояние Wi-Fi","wifi.signal":"Уровень сигнала Wi-Fi","wifi.reset":"Сбросить WiFi (режим настройки)",
   "wifi.connected":"подключено","wifi.disconnected":"не подключено",
   "wifi.q.excellent":"отличный","wifi.q.good":"хороший","wifi.q.med":"средний","wifi.q.weak":"слабый","wifi.q.veryWeak":"очень слабый",
   "dev.title":"Прибор · AtomSpectra","dev.serial":"Серийный №","dev.ver":"Версия прошивки",
@@ -493,13 +602,14 @@ var DICT={
   "cal.set":"Задана (%1 коэфф., порядок %2)","cal.unset":"Не задана",
   "tz.title":"Часовой пояс","tz.label":"Пояс отображения","tz.hint":"Влияет на ось времени, таблицу и CSV-экспорт вкладки «Мониторинг». Хранится в браузере.","tz.auto":"Авто (браузер, %1)","tz.saved":"Сохранено: %1",
   "confirm.rebootDev":"Перезагрузить прибор?","confirm.rebootEsp":"Перезагрузить ESP32?","confirm.resetWifi":"Сбросить WiFi и войти в режим настройки?",
+  "lan.main":"Основной маршрут","lan.tip":"При потере LAN откройте адрес Wi-Fi. Уже открытые соединения потребуется восстановить.","lan.events":"События LAN · время с запуска",
   "field.title":"Полевой режим · Время","field.mode":"Режим сети","field.apSsid":"Точка доступа","field.apClients":"Подключено телефонов","field.timeSrc":"Источник времени","field.setTime":"Установить время с телефона","field.timeHint":"В полевом режиме (без интернета) время берётся с телефона. Кнопка задаёт его вручную.","field.apPassTitle":"Пароль полевой точки доступа","field.apPassSave":"Сменить пароль AP (перезагрузка)","field.modeSta":"Домашняя сеть (Indoor)","field.modeAp":"Полевой AP (Outdoor)","field.modeSetup":"Настройка","field.modeApForced":"Outdoor (полевой AP, принудительно)","field.modeApFallback":"Outdoor (полевой AP, fallback)","field.passDefaultWarn":"Пароль AP — публичный по умолчанию; для людных мест смени пароль.","field.srcNone":"нет (1970)","field.srcBrowser":"браузер (авто)","field.srcManual":"ручной","field.passChanged":"Пароль сохранён, перезагрузка...","field.passShort":"Минимум 8 символов","field.confirmPass":"Сменить пароль точки доступа? Плата перезагрузится.",
   "tc":"TC",
   "sect.net":"Сеть и время","sect.meas":"Измерения","sect.maint":"Обслуживание",
   "ap.title":"Точка доступа (AP)","sum.min":"мин","sum.of":"из","sum.ch":"кан.",
   "sum.calOk":"калибровка задана","sum.calWarn":"калибровка не задана",
   "ota.dropHint":"Перетащите файл или выберите",
-  "sec.ov":"Обзор","sec.ov.sub":"плата · wifi · прибор",
+  "sec.storage":"Хранилище","sec.ov":"Обзор","sec.ov.sub":"плата · сеть · прибор",
   "sec.net":"Сеть и время","sec.boot":"Старт платы","sec.dose":"Мощность дозы",
   "sec.bk":"Резервные копии","sec.fw":"Прошивка",
   "sec.danger":"Опасные действия","sec.danger.sub":"перезагрузка · сброс WiFi",
@@ -547,7 +657,7 @@ var DICT={
   "ghota.rebootWait":"waiting for reboot…","ghota.rebootDone":"installed, version %1",
   "ota.done":"Updated: %1 (partition %2)",
   "esp.uptime":"Uptime","esp.freeHeap":"Free heap","esp.minHeap":"Min free heap",
-  "wifi.state":"State","wifi.signal":"Signal level","wifi.reset":"Reset WiFi (setup mode)",
+  "wifi.state":"State","net.title":"Network","net.wifi":"Wi-Fi status","wifi.signal":"Wi-Fi signal level","wifi.reset":"Reset WiFi (setup mode)",
   "wifi.connected":"connected","wifi.disconnected":"disconnected",
   "wifi.q.excellent":"excellent","wifi.q.good":"good","wifi.q.med":"fair","wifi.q.weak":"weak","wifi.q.veryWeak":"very weak",
   "dev.title":"Device · AtomSpectra","dev.serial":"Serial №","dev.ver":"Firmware version",
@@ -586,6 +696,7 @@ var DICT={
   "cal.set":"Set (%1 coef., order %2)","cal.unset":"Not set",
   "tz.title":"Time zone","tz.label":"Display zone","tz.hint":"Affects the time axis, table and CSV export of the Monitoring tab. Stored in the browser.","tz.auto":"Auto (browser, %1)","tz.saved":"Saved: %1",
   "confirm.rebootDev":"Reboot device?","confirm.rebootEsp":"Reboot ESP32?","confirm.resetWifi":"Reset WiFi and enter setup mode?",
+  "lan.main":"Default route","lan.tip":"If LAN goes down, open the Wi-Fi address and reconnect.","lan.events":"LAN events · uptime",
   "field.title":"Field mode · Time","field.mode":"Network mode","field.apSsid":"Access point","field.apClients":"Phones connected","field.timeSrc":"Time source","field.setTime":"Set time from phone","field.timeHint":"In field mode (no internet) the time comes from the phone. This button sets it manually.","field.apPassTitle":"Field access point password","field.apPassSave":"Change AP password (reboot)","field.modeSta":"Home network (Indoor)","field.modeAp":"Field AP (Outdoor)","field.modeSetup":"Setup","field.modeApForced":"Outdoor (field AP, forced)","field.modeApFallback":"Outdoor (field AP, fallback)","field.passDefaultWarn":"AP password is public by default; change it for crowded places.","field.srcNone":"none (1970)","field.srcBrowser":"browser (auto)","field.srcManual":"manual","field.passChanged":"Password saved, rebooting...","field.passShort":"Minimum 8 characters","field.confirmPass":"Change access point password? The board will reboot.",
 
   "tc":"TC",
@@ -593,7 +704,7 @@ var DICT={
   "ap.title":"Access point (AP)","sum.min":"min","sum.of":"of","sum.ch":"ch",
   "sum.calOk":"calibration set","sum.calWarn":"calibration not set",
   "ota.dropHint":"Drop a file or choose one",
-  "sec.ov":"Overview","sec.ov.sub":"board · wifi · device",
+  "sec.storage":"Storage","sec.ov":"Overview","sec.ov.sub":"board · network · device",
   "sec.net":"Network and time","sec.boot":"Board start","sec.dose":"Dose rate",
   "sec.bk":"Backups","sec.fw":"Firmware",
   "sec.danger":"Dangerous actions","sec.danger.sub":"reboot · WiFi reset",
@@ -851,9 +962,28 @@ async function refreshBootJournal(){
  }
  renderBootJournal();
 }
+function showLan(r){
+ const en=document.documentElement.lang==="en";
+ const names={no_link:en?"No link":"Нет связи",starting:en?"Starting":"Запуск",dhcp:en?"Waiting for DHCP":"Ожидание DHCP",online:en?"Connected":"Подключено",off:en?"Off":"Выключено",stopped:en?"Stopped":"Остановлено",error:en?"Error":"Ошибка"};
+ const state=names[r.eth_state]||"—";
+ const route=r.net_primary==="lan"?"LAN":r.net_primary==="wifi"?"Wi-Fi":"—";
+ const set=(id,v)=>document.getElementById(id).textContent=v;
+ set("lan-state",state+(r.eth_error?" · "+r.eth_error:""));
+ set("lan-short",r.eth_ip||state);
+ set("lan-route",route);set("lan-active",route);
+ set("lan-log",(r.eth_events||[]).map(e=>Math.floor(e.uptime_s/3600)+":"+String(Math.floor(e.uptime_s/60)%60).padStart(2,"0")+":"+String(e.uptime_s%60).padStart(2,"0")+"  "+(names[e.state]||"—")).join("\n")||"—");
+ for(const [id,ip] of [["lan-ip",r.eth_ip],["lan-wifi",r.wifi_ip]]){
+  set(id,"—");
+  if(ip&&/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)){
+   const a=document.createElement("a");a.href="http://"+ip+"/system#net";a.textContent=ip;
+   document.getElementById(id).replaceChildren(a);
+  }
+ }
+}
 async function refreshSystem(){
  try{
   var r=await(await fetch("/api/system")).json();
+  showLan(r);
   var heapKB=Math.round((r.free_heap||0)/1024);
   heap.push(heapKB); if(heap.length>80)heap.shift();
   document.getElementById("heap-cur").textContent=heapKB;
@@ -894,7 +1024,7 @@ async function refreshSystem(){
   if(r.wifi_connected){
    document.getElementById("wifi-state").innerHTML='<span style="color:var(--accent)">'+t("wifi.connected")+'</span>';
    document.getElementById("wifi-ssid").textContent=r.ssid||"—";
-   document.getElementById("wifi-ip").textContent=location.hostname;
+   document.getElementById("wifi-ip").textContent=r.wifi_ip||(r.net_mode==="field_ap"?location.hostname:"—");
    var sws=document.getElementById("sum-wifi-ssid"); if(sws)sws.textContent=r.ssid||"—";
    var rssi=r.rssi;
    if(typeof rssi==="number"){
@@ -908,14 +1038,14 @@ async function refreshSystem(){
     var swr=document.getElementById("sum-wifi-rssi"),swb=document.getElementById("sum-wifi-bar"),sws2=document.getElementById("sum-wifi-sub");
     if(swr)swr.textContent=rssi+" dBm";
     if(swb){swb.style.width=qPct.toFixed(0)+"%";swb.style.background=rfi.style.background;}
-    if(sws2)sws2.textContent=qDesc+" · "+location.hostname;
+    if(sws2)sws2.textContent=qDesc+" · "+(r.wifi_ip||"—");
    }else{
     document.getElementById("wifi-rssi").textContent="—";
    }
   }else{
    document.getElementById("wifi-state").innerHTML='<span style="color:#ff8a82">'+t("wifi.disconnected")+'</span>';
    document.getElementById("wifi-ssid").textContent="—";
-   document.getElementById("wifi-ip").textContent=location.hostname;
+   document.getElementById("wifi-ip").textContent=r.wifi_ip||(r.net_mode==="field_ap"?location.hostname:"—");
    document.getElementById("wifi-rssi").textContent="—";
    var sws0=document.getElementById("sum-wifi-ssid"); if(sws0)sws0.textContent="—";
    var swr0=document.getElementById("sum-wifi-rssi"); if(swr0)swr0.textContent="—";
@@ -1204,10 +1334,11 @@ async function clearDoseCurve(statusId){
 }
 
 /* Разделы страницы: список слева, один раздел справа; выбор хранится в location.hash (#ov #net #boot #dose #bk #fw #danger). */
-var SECS=["ov","net","boot","dose","bk","fw","danger"];
+var SECS=["ov","storage","net","boot","dose","bk","fw","danger"];
 var secTimers={},stTimers={},bcReady=false;
 function showSec(name){
  if(SECS.indexOf(name)<0)name="ov";
+ if(name==="storage"&&window.refreshStorage)window.refreshStorage();
  SECS.forEach(function(k){var s=document.getElementById("sec-"+k);if(s)s.classList.toggle("on",k===name);});
  var ls=document.querySelectorAll(".sec-link");
  for(var i=0;i<ls.length;i++){var on=ls[i].getAttribute("data-sec")===name;ls[i].classList.toggle("on",on);

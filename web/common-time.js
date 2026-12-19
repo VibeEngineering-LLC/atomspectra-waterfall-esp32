@@ -367,3 +367,23 @@ function smaRatioSeries(counts, durs, win) {
     return out;
 }
 /*SMA-END*/
+
+window.showSDUsage=function(r,wide){
+ const en=document.documentElement.lang==="en",el=document.getElementById("sdUsage"),bar=document.getElementById("sdFill");
+ if(!el||!bar)return;
+ const t=r.sd_total||0,free=r.sd_free||0,u=Math.max(0,t-free),p=t?100*u/t:0;
+ const fmt=x=>(x/1048576).toFixed(x<1048576?2:1);
+ const ok=r.sd_state==="ready"&&t>0;
+ const states={starting:en?"starting":"запуск",ejected:en?"ejected":"отключена",mount_error:en?"not mounted":"не подключена"};
+ const mb=en?" MiB":" МиБ";
+ el.textContent=ok?fmt(u)+" / "+fmt(t)+mb+" ("+(p>0&&p<0.1?"<0.1":p.toFixed(1))+"%)"+(wide?(en?" · free ":" · свободно ")+fmt(free)+mb:""):(states[r.sd_state]||r.sd_state||"—");
+ if(r.sd_errors)el.textContent+=(en?" · errors ":" · ошибок ")+r.sd_errors;
+ bar.style.width=(ok?p:0)+"%";
+ bar.style.background=p>90?"#ff8a82":p>70?"#f0c45a":"var(--accent)";
+ el.style.color=!ok||r.sd_errors?"#f0c45a":"";
+ const status=document.getElementById("sdArchiveStatus");
+ if(status){
+  status.textContent=ok?(en?"Copied since boot: ":"Скопировано за запуск: ")+(r.sd_copied||0)+(window.wfStat&&wfStat.recording&&wfStat.persist?(en?" · active segment copies after close":" · текущий сегмент копируется после закрытия"):""):el.textContent;
+  if(!ok)document.getElementById("sdFiles").replaceChildren();
+ }
+};
