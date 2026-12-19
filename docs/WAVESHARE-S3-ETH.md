@@ -6,6 +6,12 @@
 
 *Фото Waveshare. Разъём USB-C расположен под RJ45.*
 
+| Плата с дополнительным модулем PoE | Слот microSD на обратной стороне |
+|:---:|:---:|
+| [<img src="https://www.waveshare.com/img/devkit/ESP32-S3-ETH/ESP32-S3-ETH-details-5-3.jpg" alt="Waveshare ESP32-S3-ETH с установленным модулем PoE" width="336">](https://www.waveshare.com/img/devkit/ESP32-S3-ETH/ESP32-S3-ETH-details-5-3.jpg) | [<img src="https://www.waveshare.com/img/devkit/ESP32-S3-ETH/ESP32-S3-ETH-details-11-3.jpg" alt="Слот TF для microSD на обороте ESP32-S3-ETH" width="240">](https://www.waveshare.com/img/devkit/ESP32-S3-ETH/ESP32-S3-ETH-details-11-3.jpg) |
+
+*Фотографии Waveshare. Модуль PoE устанавливается отдельно. На стенде sd6 питание по PoE не проверялось.*
+
 ## Перед установкой
 
 Сверьте маркировку **ESP32-S3-ETH**, W5500, 16 МБ Flash и 8 МБ PSRAM. Этот выпуск предназначен только для этой платы. Для DevKitC-1 и других плат используйте свой профиль. Сохраните важные записи и настройки до прошивки.
