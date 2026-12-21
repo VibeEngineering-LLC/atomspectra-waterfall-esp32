@@ -126,7 +126,11 @@ static void cdc_teardown(uint8_t reason);
 static volatile uint8_t s_teardown_req = 0;
 // Defer RX ring/parser reset to usb_rx_worker — xStreamBufferReset from alien tasks
 // while Receive is blocked returns pdFAIL and leaves stale bytes / races SHPROTO state.
-static volatile uint8_t s_rx_reset_req = 0;
+// usb_conn is the only requester. Worker is the only acknowledger.
+static _Atomic uint32_t s_rx_reset_req, s_rx_reset_ack;
+static _Atomic uintptr_t s_rx_cookie;
+static _Atomic unsigned s_rx_callbacks, s_rx_enabled;
+static uintptr_t s_cookie_seq;
 
 static uint8_t s_rx_buf[4096];
 static shproto_struct s_rx_packet;
@@ -202,10 +206,11 @@ static void devlog_push(const uint8_t *txt, int len)
 // Значения задаёт usb_host_cdc_set_autostart() из main.c (читая boot_config из NVS).
 static bool s_boot_autostart_spec = false;
 static bool s_boot_autostart_wf   = false;
-static volatile bool s_rst_pending = false;   // Н-4: -rst ждёт ближайшего коннекта
+static _Atomic unsigned s_rst_pending = false;   // Н-4: -rst ждёт ближайшего коннекта
 static uint32_t s_rst_pending_gen;            // Н-Д1: поколение сброса, который досылаем
 static portMUX_TYPE s_rst_mux = portMUX_INITIALIZER_UNLOCKED; /* C-40: pending и gen — одна пара под spinlock (httpd на ядре 1, usb_conn на ядре 0) */
 static void rst_pending_dispatch(void);
+static int send_text_command_internal(const char *cmd, const uint32_t *retry_gen);
 static bool s_boot_once_done      = false;
 
 // #CMD-1/#AWF-12b: разбор дампа -cal (40 регистров, строки по 8 hex через
@@ -339,36 +344,58 @@ static void feed_shproto(const uint8_t *d, size_t n) {
 // CDC-драйвера(8) и usb_lib(7) на core0 — не вытесняет USB-сервис; ВЫШЕ httpd(5) —
 // успевает разгребать кольцо. Стек 8192: тот же путь разбора (-inf парсер), что
 // раньше жил в CDC-таске с 8192 (P1-1 static-буферы уже вынесены).
+static bool cdc_rx_ready(void)
+{
+    return s_rx_reset_ack == s_rx_reset_req;
+}
+
+static bool cdc_rx_apply_reset(void)
+{
+    uint32_t ticket = s_rx_reset_req;
+    if (ticket == s_rx_reset_ack) return true;
+    if (!s_rx_ring || s_rx_callbacks || xStreamBufferReset(s_rx_ring) != pdPASS)
+        return false;
+    shproto_init(&s_rx_packet, s_rx_buf, sizeof(s_rx_buf));
+    s_text_accum_len = 0;
+    s_text_marks = (text_accum_marks_t){0};
+    s_text_flush_armed = false;
+    spectrum_usb_session_bump();
+    s_rx_reset_ack = ticket;
+    return cdc_rx_ready();
+}
+
+// A callback that entered before revocation holds a reference until finished.
+// A callback that entered later must match the new non-reused cookie.
+static bool cdc_rx_enter(void *arg)
+{
+    ++s_rx_callbacks;
+    if (arg && (uintptr_t)arg == s_rx_cookie) return true;
+    --s_rx_callbacks;
+    return false;
+}
+
 static void usb_rx_worker(void *arg)
 {
     static uint8_t chunk[2048];
     while (1) {
         if (!s_rx_ring) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
         // Apply deferred RX path reset only on this task (owns Receive + SHPROTO feed).
-        if (s_rx_reset_req) {
-            s_rx_reset_req = 0;
-            shproto_init(&s_rx_packet, s_rx_buf, sizeof(s_rx_buf));
-            s_text_accum_len = 0;
-            s_text_marks = (text_accum_marks_t){0};
-            s_text_flush_armed = false;
-            (void)xStreamBufferReset(s_rx_ring);
-            spectrum_usb_session_bump();   // Н-1.1/Н-Д2: STAT прошлого сеанса — не свежий
-        }
-        // У1 (раунд 3): TEXT_ACCUM_QUIET_MS без текстовых пакетов — отложенный дамп
-        // (конец на границе строки мог быть началом нового дампа) разбирается.
+        if (!cdc_rx_apply_reset()) { vTaskDelay(1); continue; }
         if (s_text_flush_armed && (diag_now_ms() - s_text_last_ms) >= TEXT_ACCUM_QUIET_MS) {
             s_text_flush_armed = false;
             usb_host_cdc_apply_text_accum_result(text_accum_flush(s_text_accum, &s_text_accum_len,
                 (int)sizeof(s_text_accum), &s_text_marks));
         }
         size_t n = xStreamBufferReceive(s_rx_ring, chunk, sizeof(chunk), pdMS_TO_TICKS(200));
-        if (n == 0) continue;                 // таймаут, данных нет
+        if (!n || !cdc_rx_ready() || !s_rx_enabled || __atomic_load_n(&s_teardown_req, __ATOMIC_ACQUIRE)) continue;                 // таймаут, данных нет
         if (s_raw_rx_cb) s_raw_rx_cb(chunk, n);   // порядок как раньше: raw → parser
         feed_shproto(chunk, n);
     }
 }
 
 static bool handle_rx(const uint8_t *data, size_t data_len, void *arg) {
+    if (!cdc_rx_enter(arg)) return true;
+    if (!s_rx_enabled) { --s_rx_callbacks; return true; }
     // Only the CDC driver task updates these. Publish once per callback.
     static usb_sd14_diag_t rx;
     static uint64_t prev_full_us;
@@ -413,6 +440,7 @@ static bool handle_rx(const uint8_t *data, size_t data_len, void *arg) {
     if (rx.rx_cb_last_us > rx.rx_cb_max_us) rx.rx_cb_max_us = rx.rx_cb_last_us;
     s_diag.rx14 = rx;
     portEXIT_CRITICAL(&s_rx_diag_mux);
+    --s_rx_callbacks;
     return true;
 }
 
@@ -424,15 +452,15 @@ static void cdc_reset_rx_path(void)
 {
     // Signal usb_rx_worker; do not reset the stream buffer from teardown/open
     // (alien task vs blocked Receive → pdFAIL / stale mid-frame).
-    s_rx_reset_req = 1;
+    s_rx_enabled = 0;
+    s_rx_cookie = 0;
+    ++s_rx_reset_req;
 }
 
-// Wait briefly for worker to apply s_rx_reset_req (open path before -inf).
-static void cdc_wait_rx_path_reset(void)
+static bool cdc_wait_rx_path_reset(void)
 {
-    for (int i = 0; i < 30 && s_rx_reset_req; i++) {
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
+    for (int i = 0; i < 50 && !cdc_rx_ready(); ++i) vTaskDelay(pdMS_TO_TICKS(10) + 1);
+    return cdc_rx_ready();
 }
 
 // #FW-51: unified close path for DISCONNECT / CDC ERROR / RX watchdog / empty bus.
@@ -447,6 +475,7 @@ static void cdc_teardown(uint8_t reason)
         return;
     }
     DIAG_LOCK();
+    cdc_reset_rx_path();
     h = s_cdc_dev;
     s_cdc_dev = NULL;
     s_diag.cdc_open = false;
@@ -469,8 +498,6 @@ static void cdc_teardown(uint8_t reason)
     if (h)
         spectrum_t1_on_cdc_teardown();
 
-    // Close first, then reset RX: if reset precedes close, IDF may still deliver
-    // late IN bytes into s_rx_ring after the worker has already drained the flag.
     if (h) {
         esp_err_t cerr = cdc_acm_host_close(h);
         if (cerr != ESP_OK) {
@@ -480,7 +507,6 @@ static void cdc_teardown(uint8_t reason)
     }
 
     xSemaphoreGive(s_tx_mutex);
-    cdc_reset_rx_path();
 
     static const char *const names[] = {
         "none", "disconnect", "error", "rx_watchdog", "bus_empty", "recover"
@@ -491,7 +517,7 @@ static void cdc_teardown(uint8_t reason)
 
 static void handle_event(const cdc_acm_host_dev_event_data_t *event, void *user_ctx)
 {
-    (void)user_ctx;
+    if (!cdc_rx_enter(user_ctx)) return;
     switch (event->type) {
     case CDC_ACM_HOST_ERROR:
         // #FW-51: previously log-only → silent stall with false-green connected.
@@ -505,6 +531,7 @@ static void handle_event(const cdc_acm_host_dev_event_data_t *event, void *user_
     default:
         break;
     }
+    --s_rx_callbacks;
 }
 
 static bool enum_filter_cb(const usb_device_desc_t *dev_desc, uint8_t *bConfigurationValue)
@@ -549,13 +576,17 @@ static void try_open_device(void)
         s_pending_close=NULL;
     }
 
+    if (s_cookie_seq == UINTPTR_MAX) return;
+    if (!s_rx_reset_req || s_rx_cookie) cdc_reset_rx_path();
+    if (!cdc_wait_rx_path_reset() || __atomic_load_n(&s_teardown_req, __ATOMIC_ACQUIRE)) return;
+    uintptr_t cookie = ++s_cookie_seq;
     const cdc_acm_host_device_config_t dev_config = {
         .connection_timeout_ms = 5000,
         .out_buffer_size = 1024,
         .in_buffer_size = USB_SD14_IN_BYTES,        /* #TCP-5: откат до 1024 — 36КБ → ESP_ERR_NO_MEM (DMA largest_block=31744). Тест на native Linux отложен до починки железа */
         .event_cb = handle_event,
         .data_cb = handle_rx,
-        .user_arg = NULL,
+        .user_arg = (void *)cookie,
     };
 
     static int s_attempt = 0;
@@ -590,6 +621,7 @@ static void try_open_device(void)
     // The driver may deliver the first callback during open.
     in21_ready(0);
     __atomic_store_n(&s_rx_cb_count, 0u, __ATOMIC_RELAXED);
+    s_rx_cookie = cookie;
     esp_err_t err = cdc_acm_host_open_vendor_specific(ANALYZER_VID, ANALYZER_PID, 0, &dev_config, &s_cdc_dev);
     DIAG_LOCK();
     s_diag.last_open_errno = (int32_t)err;
@@ -600,6 +632,7 @@ static void try_open_device(void)
     portEXIT_CRITICAL(&s_trace_mux);
     DIAG_UNLOCK();
     if (err != ESP_OK) {
+        cdc_reset_rx_path();
         if (s_attempt <= 3 || (s_attempt % 15) == 0) {
             ESP_LOGW(TAG, "open failed: %s (attempt %d, devs_on_bus=%d)", esp_err_to_name(err), s_attempt, num_devs);
         }
@@ -634,10 +667,11 @@ static void try_open_device(void)
     DIAG_UNLOCK();
     ESP_LOGI(TAG, "FTDI configured baud=%u 8N1", ANALYZER_BAUD);
     ESP_LOGI(TAG, "Analyzer connected (VID=%04x PID=%04x)", ANALYZER_VID, ANALYZER_PID);
-    // #FW-43 hotplug: purge any mid-frame RX state from the previous session before
-    // we talk to the instrument again.
-    cdc_reset_rx_path();
-    cdc_wait_rx_path_reset();
+    if (ftdi_mask != 0x7f || __atomic_load_n(&s_teardown_req, __ATOMIC_ACQUIRE)) {
+        cdc_teardown(CDC_FAULT_ERROR);
+        return;
+    }
+    s_rx_enabled = 1;
     // Give FTDI + MCU UART more settle time after USB re-enum (100 ms was tight on replug).
     vTaskDelay(pdMS_TO_TICKS(300));
 
@@ -758,7 +792,12 @@ static void rst_pending_dispatch(void)
         return;
     }
 
-    if (usb_host_send_text_command("-rst") == 0) {
+    int rc = send_text_command_internal("-rst", &g);
+    if (rc == RESET_SUPERSEDED || rc == RESET_UNCERTAIN || rc == RESET_FINALIZE_ERROR) {
+        if (rc == RESET_FINALIZE_ERROR) ESP_LOGE(TAG, "Reset sent; unable to persist delivery");
+        return;
+    }
+    if (rc == 0) {
         ESP_LOGW(TAG, "pending -rst sent to device (FW-3 boot clear / Reset not delivered)");
         return;
     }
@@ -1033,11 +1072,16 @@ bool usb_host_cdc_is_connected(void)
     return (now - rx_ts) < CDC_RX_STALE_MS;
 }
 
-static int cdc_send_packet(const uint8_t *data, size_t len, bool manual_sho)
+bool usb_host_cdc_reset_begin(void)
 {
-    if (!s_cdc_dev) return -1;
-    if (xSemaphoreTake(s_tx_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return -1;
-    if (!s_cdc_dev) { xSemaphoreGive(s_tx_mutex); return -1; }
+    if (!s_tx_mutex || xSemaphoreTake(s_tx_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+    if (s_rx_enabled && s_cdc_dev && !__atomic_load_n(&s_teardown_req, __ATOMIC_ACQUIRE)) return true;
+    xSemaphoreGive(s_tx_mutex);
+    return false;
+}
+
+static int cdc_send_reserved(const uint8_t *data, size_t len, bool manual_sho)
+{
     if (manual_sho) trace_event(ST_MANUAL_BEGIN, 0);
     else trace_interrupt(false);  // another command can also elicit "-ok collecting"
     esp_err_t err = cdc_acm_host_data_tx_blocking(s_cdc_dev, data, len, 1000);
@@ -1056,6 +1100,29 @@ static int cdc_send_packet(const uint8_t *data, size_t len, bool manual_sho)
     DIAG_UNLOCK();
     xSemaphoreGive(s_tx_mutex);
     return (err == ESP_OK) ? 0 : -1;
+}
+
+int usb_host_cdc_reset_end(const uint8_t *packet, size_t len)
+{
+    if (packet) return cdc_send_reserved(packet, len, false);
+    xSemaphoreGive(s_tx_mutex);
+    return -1;
+}
+
+static int cdc_send_packet(const uint8_t *data, size_t len, bool manual_sho)
+{
+    if (!usb_host_cdc_reset_begin()) return -1;
+    return cdc_send_reserved(data, len, manual_sho);
+}
+
+int usb_host_cdc_send_session(const uint8_t *data, size_t len, uint32_t session)
+{
+    if (!usb_host_cdc_reset_begin()) return -1;
+    if (session != spectrum_usb_session()) {
+        xSemaphoreGive(s_tx_mutex);
+        return RESET_SUPERSEDED;
+    }
+    return cdc_send_reserved(data, len, false);
 }
 
 int usb_host_cdc_send(const uint8_t *data, size_t len)
@@ -1240,15 +1307,16 @@ void usb_host_cdc_devlog_json(uint32_t since, char *out, size_t outsz)
 // usb_host_send_text_command (после гейта) и авто-запросом "-cal", чтобы не
 // рекурсировать в собственный гейт. Тело — прежний usb_host_send_text_command
 // один-в-один (TX SHPROTO-пакета + diag/acq_intent/device_reset учёт).
-static int send_text_packet(const char *cmd0, shproto_struct pkt)
+static int send_text_packet(const char *cmd0, shproto_struct pkt, const uint32_t *retry_gen)
 {
     if (!strcmp(cmd0, "-sho")) return cdc_send_packet(pkt.data, pkt.len, true);
     if (cmd_is_device_reset(cmd0)) (void)spectrogram_flush_tail(1200);   // #RST-TAIL
+    if (cmd_is_device_reset(cmd0)) return spectrum_reset_send(pkt.data, pkt.len, false, retry_gen);
     int rc = usb_host_cdc_send(pkt.data, pkt.len);
     return rc;
 }
 
-static int send_text_command_raw(const char *cmd)
+static int send_text_command_internal(const char *cmd, const uint32_t *retry_gen)
 {
     const char *cmd0 = cmd;  // #FW-43: do not advance cmd before strncpy label
     // pkt_buf[512] on stack; shproto_packet_add_data silently truncates when full
@@ -1264,7 +1332,7 @@ static int send_text_command_raw(const char *cmd)
     shproto_packet_add_data(&pkt, '\0');
     shproto_packet_complete(&pkt);
     uint32_t cl_seq = cmdlog_glue_record(cmdlog_glue_src_from_task(), cmd, in_len, 1);   // t1: кадр всегда кончается \0
-    int rc = send_text_packet(cmd0, pkt);
+    int rc = send_text_packet(cmd0, pkt, retry_gen);
     cmdlog_glue_result(cl_seq, rc == 0, rc);
     if (rc == 0) {
         DIAG_LOCK();
@@ -1276,10 +1344,6 @@ static int send_text_command_raw(const char *cmd)
         if (!s_sho.active || !strcmp(cmd0, "-sho")) sho_test_end(&s_sho_test, diag_now_ms());
         if (!strcmp(cmd0, "-sho")) sho_requested(&s_sho, diag_now_ms());
         DIAG_UNLOCK();
-        // P1-a (ревью 97b71d0..6426bb8): «-rst» ЛЮБЫМ путём (свои команды,
-        // /api/command через handle_command→сюда, TCP-мост — свой хук ниже)
-        // обязан чистить базу так же, как кнопка UI «Сброс».
-        if (cmd_is_device_reset(cmd0)) spectrum_reset();
     }
     return rc;
 }
@@ -1323,7 +1387,7 @@ static void usb_host_cdc_calib_autoread_gate(void)
     // Н-1: калибровка на плате задана (запрос ради серийника) — её не заменять.
     // #59 (1.2.30): при включённой настройке «всегда читать калибровку» коэффициенты прибора применяются и поверх заданной.
     spectrum_calib_set_serial_only(calib_request_serial_only(spectrum_calibration_is_missing(), boot_config_calib_always()));
-    if (send_text_command_raw("-cal") == 0) {
+    if (send_text_command_internal("-cal", NULL) == 0) {
         ESP_LOGI(TAG, "calibration or serial not set -> requesting -cal before -sta");
         vTaskDelay(pdMS_TO_TICKS(100));
     } else {
@@ -1343,7 +1407,7 @@ int usb_host_send_text_command(const char *cmd)
     if (cmd_is_acq_start(cmd) &&
         calib_autoread_needed_pref(spectrum_calibration_is_missing(), spectrum_serial_is_missing(), boot_config_calib_always()))
         usb_host_cdc_calib_autoread_gate();
-    return send_text_command_raw(cmd);
+    return send_text_command_internal(cmd, NULL);
 }
 
 // #FW-43: UI «Повторить связь» — request teardown on usb_conn task (NOT httpd).
@@ -1352,5 +1416,5 @@ int usb_host_send_text_command(const char *cmd)
 void usb_host_cdc_request_recover(void)
 {
     ESP_LOGW(TAG, "CDC recover requested — defer teardown to usb_conn");
-    s_teardown_req = CDC_FAULT_RECOVER;
+    __atomic_store_n(&s_teardown_req, CDC_FAULT_RECOVER, __ATOMIC_RELEASE);
 }

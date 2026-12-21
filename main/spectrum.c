@@ -1,4 +1,7 @@
-﻿#include "sd14_trace.h"
+extern unsigned int wf_restore_pick(_Bool, _Bool, _Bool);
+extern int wf_restore_calibration_order(int);
+extern _Bool wf_restore_calibration_valid(int, _Bool);
+#include "sd14_trace.h"
 #include "atomspectra.h"
 #include "calib_autoread.h"  // #AWF-12: calib_is_missing/calib_read_is_success
 #include "spectrum_http_cache.h"  // #AWF-12b R5: spectrum_http_cache_invalidate
@@ -21,14 +24,16 @@
 #include "import_tmp_plan.h"  // #AWF-F4: какой файл SPEC_DIR - осиротевший tmp импорта
 #include "session_plan.h"   // 1.2.31: Сброс → запрос новой сессии
 #include "spectrum_restore_plan.h"  // AWF-1: выбор источника восстановления
-#include "spectrum_base_plan.h"     // AWF-3: сброс прибора и слияние база+прибор
+#include "spectrum_base_plan.h"
+#include "spectrum_rust.h"
+_Static_assert(SPECTRUM_CHANNELS == 8192, "Rust spectrum ABI requires 8192 channels");
 #include "ota_busy.h"   // sweep-B задача 2: не стартовать периодический автосейв во время OTA
 #include "esp_log.h"
 #include <stddef.h>
 #include <inttypes.h>
 #include "esp_littlefs.h"
 #include "esp_partition.h"
-#include "storage_mount_plan.h"   // F01: формат только чистого раздела (без сигнатуры littlefs)
+#include "storage_mount_plan.h"
 #include "esp_timer.h"
 #include <string.h>
 #include <stdio.h>
@@ -50,8 +55,7 @@ static const char *TAG = "spectrum";
 // AWF-3: спектр, накопленный до последнего обнаруженного сброса анализатора.
 #define BASE_FILE         STORAGE_PATH "/base.bin"
 #define BASE_TMP_FILE     STORAGE_PATH "/base.bin.tmp"
-// Метка «Reset был, спектр после него ещё не сохранён» — restore при старте
-// её видит и не поднимает ничего, записанного ДО сброса (см. spectrum_reset).
+// Persistent reset epoch and pending command state.
 #define RESET_MARK_FILE   STORAGE_PATH "/reset.mark"
 #define AUTOSAVE_RESERVE  (1024 * 1024)
 
@@ -70,9 +74,11 @@ static bool s_fs_formatted;
 // P2: определение — у backup_scan() ниже (тот же раздел, тот же DIR/readdir).
 static void cleanup_orphan_backup_tmp(void);
 static void cleanup_orphan_import_tmp(void);  // #AWF-F4: определение — сразу после cleanup_orphan_backup_tmp()
-// AWF-3: определение — у spectrum_restore_autosave() ниже (тот же раздел,
-// нужен atomic_write_snapshot).
-static void spectrum_base_save(void);
+// Request a joint checkpoint on the next main tick after a fold.
+static bool s_pair_pending;
+static bool s_retry_inflight;      // SPEC_LOCK, reset reservation wins over publication
+static bool s_prev_dev_exact;
+static uint64_t s_prev_dev_total;  // exact live count before merging with the base
 static uint32_t s_t1_session_inf;
 static bool     s_t1_refresh_sent;
 static uint32_t s_t1_open_ms;
@@ -144,6 +150,7 @@ static volatile uint32_t s_calib_reject_seq;
 // движутся синхронно, поэтому dur строк водопада остаётся честным.
 // Staging трогает ТОЛЬКО CDC-таск (histogram и STAT приходят из одного feed_shproto)
 // — лок на staging не нужен, SPEC_LOCK берётся только на публикацию.
+static spectrum_data_t *s_boot_base;
 static uint32_t *s_hist_staging;                  // [SPECTRUM_CHANNELS], PSRAM
 // AWF-3: база — спектр, накопленный до последнего обнаруженного сброса
 // анализатора. Показываемый s_spectrum.bins[i] = s_base_bins[i] + dev_bins[i]
@@ -155,14 +162,9 @@ static uint32_t  s_base_total_counts;
 static uint32_t  s_dev_resets;                    // #7: счётчик сворачиваний с боота шлюза
 static spectrum_hist_stage_t s_hist_stage;        // непрерывность свипа (idle = UINT32_MAX)
 static uint32_t  s_reset_gen;                     // AUD-ASW126 #1/#12: httpd Reset
-// 1.2.36 P1: CRC+gen последней успешной одноразовой записи current.bin. З-4 (gate pass1): писателей ДВА - spectrum_autosave()
-// (задача автосейва, вся структура после записи и снятия метки) и reset_impl (Сброс, have=false под MARK_LOCK перед unlink
-// current.bin); синхронизации между ними нет. Обычную гонку закрывает gen (инкремент s_reset_gen до снимка). Остаточное окно: снимок
-// ПОСЛЕ reset_state_zero, его rename до unlink(AUTOSAVE_FILE) в reset_impl, затем автосейв ждёт MARK_LOCK -> файл удалён, метка
-// снята, s_as_last={true,crc,G+1}, и без прибора следующие автосейвы пропускаются до изменения спектра (на старте поднимется bk_*).
-// Нужно вытеснение reset_impl между созданием метки и unlink на всё время записи (~100 мс).
+// Only the main task owns skip state. Reset changes gen under SPEC_LOCK.
 static as_last_t s_as_last;
-static uint32_t  s_as_skips;   // 1.2.36 P1: пропущенные (неизменные) одноразовые записи, /api/system autosave_skips
+static _Atomic uint32_t s_as_skips;   // 1.2.36 P1: пропущенные (неизменные) одноразовые записи, /api/system autosave_skips
 static uint32_t  s_sess_req;   // 1.2.31: запросы новой сессии (Сброс непустого спектра), под SPEC_LOCK
 static uint32_t  s_stage_reset_gen;               // снимок gen на offset==0 (CDC)
 // AWF-4: момент spectrum_reset() (esp_timer, мкс) — гейт правдоподобности STAT
@@ -190,7 +192,7 @@ typedef struct {
 } stat_stage_t;
 static stat_stage_t s_stat_stage;
 // Н-1.1: номер сеанса USB, +1 на каждом сбросе RX-пути (spectrum_usb_session_bump, usb_rxw).
-static volatile uint32_t s_usb_session;
+static _Atomic uint32_t s_usb_session;
 
 // #FW-13 фикс №2: слушатели коммита свипа. Полный свип = конец USB-burst и начало
 // тихого окна (~0.5 с до следующего свипа) — единственная фаза, где flash-запись
@@ -229,41 +231,38 @@ static int st_mount(void *ctx)
     return ret;
 }
 
-/* signature: read superblock blocks, look for the LittleFS magic */
+/* An unreadable partition is never evidence of a blank partition. */
 static storage_sig_t st_signature(void *ctx)
 {
     (void)ctx;
     const esp_partition_t *p = esp_partition_find_first(
         ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "storage");
-    if (p == NULL) return STORAGE_SIG_UNKNOWN;
-
+    if (!p || !p->size) return STORAGE_SIG_UNKNOWN;
     uint8_t *buf = malloc(STORAGE_SB_BLOCK);
-    if (buf == NULL) return STORAGE_SIG_UNKNOWN;
-
-    bool any_read_fail = false;
-    bool sig_found     = false;
-
-    for (size_t b = 0; b < STORAGE_SB_BLOCKS; b++) {
-        esp_err_t r = esp_partition_read(p, b * STORAGE_SB_BLOCK, buf, STORAGE_SB_BLOCK);
-        if (r != ESP_OK) {
-            any_read_fail = true;
-        } else if (storage_block_has_sig(buf, STORAGE_SB_BLOCK)) {
-            sig_found = true;
+    if (!buf) return STORAGE_SIG_UNKNOWN;
+    storage_sig_t result = STORAGE_SIG_ABSENT;
+    for (size_t off = 0; off < p->size;) {
+        size_t n = p->size - off;
+        if (n > STORAGE_SB_BLOCK) n = STORAGE_SB_BLOCK;
+        if (esp_partition_read(p, off, buf, n) != ESP_OK) {
+            result = STORAGE_SIG_UNKNOWN;
             break;
         }
+        if (!storage_block_erased(buf, n)) {
+            result = STORAGE_SIG_PRESENT;
+            break;
+        }
+        off += n;
     }
     free(buf);
-
-    if (sig_found)     return STORAGE_SIG_PRESENT;
-    if (any_read_fail) return STORAGE_SIG_UNKNOWN;
-    return STORAGE_SIG_ABSENT;
+    return result;
 }
 
 /* format: wipe and initialise a blank LittleFS on "storage" */
 static int st_format(void *ctx)
 {
     (void)ctx;
-    ESP_LOGE(TAG, "storage has no LittleFS signature: formatting a blank partition");
+    ESP_LOGE(TAG, "entire storage partition verified erased; formatting");
     return esp_littlefs_format("storage");
 }
 
@@ -303,16 +302,18 @@ void spectrum_init(void)
 {
     s_spec_lock = xSemaphoreCreateMutex();
     s_mark_lock = xSemaphoreCreateMutex();
+    if (!s_mark_lock || !s_spec_lock) abort();
     memset(&s_spectrum, 0, sizeof(s_spectrum));
     memset(&s_device_info, 0, sizeof(s_device_info));
     // #FW-8: 32 КБ staging в PSRAM (пишется из CDC-таска ~130 chunk-ов/с — трафик
-    // копеечный). Нет PSRAM → internal heap; нет и его → legacy-путь прямой записи.
-    s_hist_staging = heap_caps_malloc(SPECTRUM_CHANNELS * sizeof(uint32_t),
-                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    // копеечный). Нет PSRAM → internal heap. Без буфера не публикуем частичные свипы.
+    // Boot finishes reading the base before the first USB worker starts.
+    // Retain the same allocation for live histogram staging.
+    s_boot_base = heap_caps_malloc(sizeof(*s_boot_base), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_boot_base) s_boot_base = malloc(sizeof(*s_boot_base));
+    s_hist_staging = s_boot_base ? s_boot_base->bins : NULL;
     if (!s_hist_staging)
-        s_hist_staging = malloc(SPECTRUM_CHANNELS * sizeof(uint32_t));
-    if (!s_hist_staging)
-        ESP_LOGE(TAG, "hist staging alloc failed — fallback to direct bin writes");
+        ESP_LOGE(TAG, "hist staging unavailable: acquisition suspended");
     // AWF-3: та же PSRAM-схема, что у s_hist_staging (32 КБ, тот же трафик —
     // пишется раз в коммит, не каждый chunk). База нулевая, пока
     // spectrum_restore_base() (main.c, после mount) её не заполнит с flash.
@@ -323,10 +324,9 @@ void spectrum_init(void)
     if (s_base_bins)
         memset(s_base_bins, 0, SPECTRUM_CHANNELS * sizeof(uint32_t));
     else
-        ESP_LOGE(TAG, "base bins alloc failed — AWF-3 base merge disabled");
+        ESP_LOGE(TAG, "base bins unavailable: acquisition suspended");
     spectrum_hist_stage_reset(&s_hist_stage);
-    // F01: форматируется только чистый раздел (нет сигнатуры littlefs в блоках 0-1);
-    // иначе повтор монтирования и работа без флеш-записи, причина — fs_state/fs_error.
+    // Only format after verifying the entire partition is erased.
     esp_err_t ret = storage_mount();
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "LittleFS mount failed: %s", esp_err_to_name(ret));
@@ -349,73 +349,33 @@ bool spectrum_fs_was_formatted(void)
     return s_fs_formatted;
 }
 
-// AWF-3 доработка (живой тест 25.09): свёртка базы и слияние — ОДНОЙ функцией
-// spectrum_base_commit() (main/spectrum_base_plan.h). До фикса fold (по STAT)
-// и merge шли раздельно: merge выполнялся ВСЕГДА, а fold — только при свежем
-// STAT; на первом коммите после реального сброса без свежего STAT merge
-// затирал восстановленный показанный спектр нулевой базой ДО того, как fold
-// успевал его сохранить (issue 25.09, база получила 9 вместо 267049).
-// spectrum_base_commit() проверяет сброс (по счёту — ВСЕГДА; по времени —
-// если STAT свежий) СТРОГО до merge — тот же код, что и host-тест.
+// Rust tests every bin before publishing. The base and displayed state
+// stay under SPEC until the matching STAT is committed.
 static bool commit_fold_and_merge_locked(bool stat_fresh, uint32_t t_new_raw, uint64_t dev_total)
 {
-    if (!s_base_bins) {
-        // Деградация: alloc базы не удался (spectrum_init) — старое прямое
-        // зеркалирование прибора без базы, как до AWF-3.
-        memcpy(s_spectrum.bins, s_hist_staging, SPECTRUM_CHANNELS * sizeof(uint32_t));
-        s_spectrum.total_counts = (uint32_t)dev_total;
-        return false;
-    }
-    spectrum_base_state_t st = { s_base_bins, s_base_time_sec, s_base_total_counts,
-                                  s_spectrum.bins, s_spectrum.total_time_sec, s_spectrum.total_counts };
-    bool did_reset = spectrum_base_commit(&st, s_hist_staging, (uint32_t)dev_total,
-                                           SPECTRUM_CHANNELS, stat_fresh, t_new_raw);
-    s_base_time_sec = st.base_time;
-    s_base_total_counts = st.base_counts;
-    s_spectrum.total_counts = st.shown_counts;
+    bool did_reset = wf_commit(s_base_bins, s_spectrum.bins, s_hist_staging,
+        dev_total, s_prev_dev_total, stat_fresh, t_new_raw, &s_base_time_sec,
+        s_spectrum.total_time_sec, &s_base_total_counts, &s_spectrum.total_counts);
+    s_prev_dev_total = dev_total;
+    s_prev_dev_exact = true;
     if (did_reset) spec_epoch_on_fold(&s_dev_resets, &s_reset_gen);   // D2: единственный инкремент s_dev_resets
     return did_reset;
 }
 
-static void commit_apply_time_stat_fresh_locked(uint32_t t_new_raw, uint32_t base_now,
-                                                uint32_t dev_prev, uint32_t expected)
-{
-    uint32_t t_new = t_new_raw;
-    if (s_spectrum.valid && t_new + 5 >= dev_prev && t_new < expected)
-        t_new = expected;
-    s_spectrum.total_time_sec = base_now + t_new;
-    s_spectrum.cpu_load       = s_stat_stage.cpu_load;
-    s_spectrum.cps            = s_stat_stage.cps;
-    s_spectrum.lost_impulses  = s_stat_stage.lost_impulses;
-    s_spectrum.pulse_width    = s_stat_stage.pulse_width;
-    s_stat_stage.tag.fresh = false;
-}
-
-static void commit_apply_time_locked(bool stat_fresh, uint32_t t_new_raw, uint32_t base_now,
-                                     uint32_t dev_prev, uint32_t expected)
-{
-    if (stat_fresh)
-        commit_apply_time_stat_fresh_locked(t_new_raw, base_now, dev_prev, expected);
-    else if (s_spectrum.valid)
-        s_spectrum.total_time_sec = base_now + expected;   // STAT потерян
-    else
-        s_spectrum.total_time_sec = base_now + 1;           // первый коммит без STAT
-}
-
-// #FW-12, обобщено на dev-относительное время (dev_prev = shown-база; база
-// прибавляется в конце). Тождественно старому поведению при base=0, и
-// корректно сразу после сворачивания: dev_prev==0 автоматически. Откат >=5с
-// раньше трактовался как рестарт прибора — теперь база сворачивается
-// (commit_fold_and_merge_locked), не молча принимается t_new абсолютом.
 static void commit_time_locked(bool stat_fresh, uint32_t t_new_raw)
 {
     static uint32_t s_drops_at_commit = 0;
     uint32_t drops_delta = s_hist_drops - s_drops_at_commit;
     s_drops_at_commit = s_hist_drops;
-    uint32_t base_now = s_base_bins ? s_base_time_sec : 0;
-    uint32_t dev_prev = s_spectrum.valid ? (s_spectrum.total_time_sec - base_now) : 0;
-    uint32_t expected = dev_prev + 1 + drops_delta;
-    commit_apply_time_locked(stat_fresh, t_new_raw, base_now, dev_prev, expected);
+    s_spectrum.total_time_sec = wf_time(s_base_time_sec, s_spectrum.total_time_sec,
+        s_spectrum.valid, stat_fresh, t_new_raw, drops_delta);
+    if (stat_fresh) {
+        s_spectrum.cpu_load      = s_stat_stage.cpu_load;
+        s_spectrum.cps           = s_stat_stage.cps;
+        s_spectrum.lost_impulses = s_stat_stage.lost_impulses;
+        s_spectrum.pulse_width   = s_stat_stage.pulse_width;
+        s_stat_stage.tag.fresh   = false;
+    }
 }
 
 // Н-7 (release-gate 1.2.29): решение гейта #58 печатается ПОСЛЕ SPEC_UNLOCK —
@@ -439,21 +399,7 @@ void spectrum_process_histogram_chunk(const uint8_t *data, size_t len)
     uint16_t offset = data[0] | (data[1] << 8);
     size_t bin_count = (len - 2) / 4;
 
-    if (!s_hist_staging) {
-        // Legacy-путь (staging не выделился): прямая запись с инкрементальным total.
-        SPEC_LOCK();
-        int64_t delta = 0;
-        for (size_t i = 0; i < bin_count && (offset + i) < SPECTRUM_CHANNELS; i++) {
-            size_t idx = 2 + i * 4;
-            uint32_t v = data[idx] | (data[idx+1] << 8) | (data[idx+2] << 16) | (data[idx+3] << 24);
-            delta += (int64_t)v - (int64_t)s_spectrum.bins[offset + i];
-            s_spectrum.bins[offset + i] = v;
-        }
-        s_spectrum.total_counts = (uint32_t)((int64_t)s_spectrum.total_counts + delta);
-        s_spectrum.valid = true;
-        SPEC_UNLOCK();
-        return;
-    }
+    if (!s_hist_staging || !s_base_bins) return;
 
     // #FW-8: сборка свипа в staging. offset==0 — старт нового свипа (официальная
     // спека); разрыв непрерывности = потерянный chunk (flash-freeze) → свип битый.
@@ -484,19 +430,18 @@ void spectrum_process_histogram_chunk(const uint8_t *data, size_t len)
     for (size_t i = 0; i < bin_count && (offset + i) < SPECTRUM_CHANNELS; i++) {
         size_t idx = 2 + i * 4;
         s_hist_staging[offset + i] =
-            data[idx] | (data[idx+1] << 8) | (data[idx+2] << 16) | (data[idx+3] << 24);
+            imp_rd32(data + idx);
     }
 
     if (spectrum_hist_stage_complete(&s_hist_stage, SPECTRUM_CHANNELS)) {
         if (s_hist_stage.ok) {
             // Полный свип: сумма вне лока (staging приватен CDC-таску), публикация
             // атомарно — bins + STAT одним куском, время когерентно counts.
-            uint64_t total = 0;
-            for (size_t i = 0; i < SPECTRUM_CHANNELS; i++) total += s_hist_staging[i];
+            uint64_t total = wf_total(s_hist_staging);
             SPEC_LOCK();
-            if (s_reset_gen != s_stage_reset_gen) {
-                SPEC_UNLOCK();
+            if (s_retry_inflight || s_reset_gen != s_stage_reset_gen) {
                 s_hist_drops++;
+                SPEC_UNLOCK();
                 ESP_LOGW(TAG, "histogram sweep dropped (reset during sweep)");
                 spectrum_hist_stage_reset(&s_hist_stage);
                 return;
@@ -533,8 +478,7 @@ void spectrum_process_histogram_chunk(const uint8_t *data, size_t len)
             // R1 (ревью-3): двусмысленный коммит (без STAT, count не сказал
             // «сброс») — не публикуем, ждём следующего (spectrum_base_plan.h).
             if (s_base_bins &&
-                spectrum_base_commit_should_defer((uint32_t)total, s_base_total_counts,
-                                                   s_spectrum.total_counts, stat_fresh)) {
+                wf_defer(total, s_prev_dev_total, stat_fresh)) {
                 SPEC_UNLOCK();
                 gate_log_emit(&glog);
                 spectrum_hist_stage_reset(&s_hist_stage);
@@ -547,17 +491,17 @@ void spectrum_process_histogram_chunk(const uint8_t *data, size_t len)
             sweep_missed_commit(&s_sweep_missed, (uint32_t)(esp_timer_get_time() / 1000));   // D1: единственная отметка коммита свипа
             if (spectrum_reset_gate_on_publish(&s_reset_gate, first_valid, reset_confirmed))
                 s_wf_resync_seq++;             // issue #58 / У-3
+            if (did_reset) s_pair_pending = true;
+            s_hist_commits++;
             SPEC_UNLOCK();
             gate_log_emit(&glog);
-            if (did_reset) spectrum_base_save();   // flash-запись, ВНЕ лока
-            s_hist_commits++;
             flash_quiet_note_commit();
             hist_drop_diag_note_commit();
             // #FW-13 фикс №2: сигнал «burst кончился, тихое окно открыто».
             for (int i = 0; i < COMMIT_LISTENERS_MAX; i++)
                 if (s_commit_listeners[i]) xSemaphoreGive(s_commit_listeners[i]);
         } else {
-            s_hist_drops++;
+            SPEC_LOCK(); s_hist_drops++; SPEC_UNLOCK();
 #if HIST_DROP_DIAG
             ESP_LOGW(TAG,
                      "histogram sweep dropped (gap in chunks), drops=%" PRIu32
@@ -581,37 +525,21 @@ void spectrum_process_histogram_chunk(const uint8_t *data, size_t len)
 void spectrum_process_stat_packet(const uint8_t *data, size_t len)
 {
     if (len < 10) return;
-    // #FW-8: STAT — в staging, публикация вместе со свипом гистограммы (когерентность
-    // время↔counts для dur строк водопада). Без staging — старый прямой путь.
-    if (s_hist_staging) {
-        s_stat_stage.total_time_sec = data[0] | (data[1]<<8) | (data[2]<<16) | (data[3]<<24);
-        s_stat_stage.cpu_load = data[4] | (data[5] << 8);
-        s_stat_stage.cps = data[6] | (data[7]<<8) | (data[8]<<16) | (data[9]<<24);
-        if (len >= 14)
-            s_stat_stage.lost_impulses = data[10] | (data[11]<<8) | (data[12]<<16) | (data[13]<<24);
-        // #DT-4: суммарная ширина импульсов (отсчёты АЦП), STAT offset 14. Диагностика;
-        // мёртвое время считается методом BecqMoni (RISE+FALL+1)/F, в расчёт не идёт.
-        if (len >= 18)
-            s_stat_stage.pulse_width = data[14] | (data[15]<<8) | (data[16]<<16) | (data[17]<<24);
-        spectrum_stat_tag_stamp(&s_stat_stage.tag, s_reset_gen, s_usb_session);
-        return;
-    }
+    if (!s_hist_staging || !s_base_bins) return;
+    s_stat_stage.total_time_sec = imp_rd32(data);
+    s_stat_stage.cpu_load = data[4] | (data[5] << 8);
+    s_stat_stage.cps = imp_rd32(data + 6);
+    if (len >= 14) s_stat_stage.lost_impulses = imp_rd32(data + 10);
+    if (len >= 18) s_stat_stage.pulse_width = imp_rd32(data + 14);
     SPEC_LOCK();
-    s_spectrum.total_time_sec = data[0] | (data[1]<<8) | (data[2]<<16) | (data[3]<<24);
-    s_spectrum.cpu_load = data[4] | (data[5] << 8);
-    s_spectrum.cps = data[6] | (data[7]<<8) | (data[8]<<16) | (data[9]<<24);
-    if (len >= 14)
-        s_spectrum.lost_impulses = data[10] | (data[11]<<8) | (data[12]<<16) | (data[13]<<24);
-    if (len >= 18)
-        s_spectrum.pulse_width = data[14] | (data[15]<<8) | (data[16]<<16) | (data[17]<<24);
+    spectrum_stat_tag_stamp(&s_stat_stage.tag, s_reset_gen, s_usb_session);
     SPEC_UNLOCK();
 }
 
 // #FW-8: диагностика сборки свипов для /api/spectrum JSON и верификации фикса.
 void spectrum_get_hist_stats(uint32_t *commits, uint32_t *drops)
 {
-    if (commits) *commits = s_hist_commits;
-    if (drops)   *drops   = s_hist_drops;
+    spectrum_get_sweep_stats(commits, drops);
 }
 
 // D1: sweep_missed для /api/status - накопленное при коммитах + текущий разрыв с последнего коммита (производное, не хранится).
@@ -886,35 +814,87 @@ int spectrum_get_tcpot_raw(char *out, size_t outsz, uint32_t *out_seq)
     return n;
 }
 
-// Под MARK_LOCK. Содержимое метки — один байт: дошёл ли -rst до прибора (Н-3.3:
-// после перезагрузки сброс повторяется только при 'P', иначе стёрли бы набор
-// прибора, сделанный ПОСЛЕ сброса). false — создать не удалось (errno сохранён).
-#define MARK_DELIVERED 'D'
-#define MARK_PENDING   'P'
-#define RESET_MARK_TMP RESET_MARK_FILE ".tmp"
-static bool reset_mark_create(char state)
+#include "snapshot_io.h"
+
+// Protected by MARK_LOCK. Missing metadata permits only epoch zero.
+static uint64_t s_epoch;
+static bool s_epoch_ready;
+static bool s_epoch_retry;
+static _Atomic unsigned s_reset_transmitting;
+static bool s_tmp_protected;
+static bool s_restored_pair;
+static bool s_backup_io_skipped;
+static const char *s_restore_status = "none"; // boot only; immutable once HTTP starts
+
+const char *spectrum_restore_status(void)
 {
-    // F-03: 'P' — во временный файл и rename поверх: при обрыве питания между созданием
-    // файла и записью байта пустая метка читалась бы как 'D' и досылка -rst терялась.
-    // Для 'D' потеря безвредна — пишем напрямую, как раньше.
-    if (state == MARK_PENDING) {
-        FILE *t = fopen(RESET_MARK_TMP, "wb");
-        bool tok = t && (fputc(state, t) != EOF);
-        if (t) tok = (fclose(t) == 0) && tok;
-        if (tok && rename(RESET_MARK_TMP, RESET_MARK_FILE) == 0) {
-            s_mark_present = true;
-            s_mark_state = MARK_PENDING;
-            return true;
-        }
-        unlink(RESET_MARK_TMP);   // не вышло — прежний способ ниже
+    return s_restore_status;
+}
+
+// MARK_LOCK, or single-threaded boot. Never truncate the last recovered file.
+static bool promote_recovered_tmp(void)
+{
+    if (!s_epoch_ready) return false;
+    if (!s_tmp_protected) return true;
+    if (rename(AUTOSAVE_TMP_FILE, AUTOSAVE_FILE) != 0) return false;
+    s_tmp_protected = false;
+    return true;
+}
+
+static void capture_pair_locked(spectrum_data_t *pair)
+{
+    memcpy(pair, &s_spectrum, sizeof(*pair));
+    pair->valid = false;
+    memset(pair + 1, 0, sizeof(*pair));
+    memcpy(pair[1].bins, s_base_bins, sizeof(pair[1].bins));
+    pair[1].total_time_sec = s_base_time_sec;
+    pair[1].total_counts = s_base_total_counts;
+    if (s_prev_dev_exact) snapshot_set_device_total(pair + 1, s_prev_dev_total);
+    pair[1].valid = true;
+}
+
+bool spectrum_checkpoint_pending(void)
+{
+    SPEC_LOCK(); bool pending = s_pair_pending; SPEC_UNLOCK();
+    return pending;
+}
+
+static void checkpoint_done(uint32_t gen, uint32_t folds)
+{
+    SPEC_LOCK();
+    if (gen == s_reset_gen && folds == s_dev_resets) s_pair_pending = false;
+    SPEC_UNLOCK();
+}
+
+static bool ensure_epoch(void)
+{
+    if (!s_epoch_ready && s_epoch_retry && marker_store(s_mark_state, s_epoch)) {
+        s_epoch_ready = s_mark_present = true;
+        s_epoch_retry = false;
     }
-    FILE *mark = fopen(RESET_MARK_FILE, "wb");
-    if (!mark) return false;
-    bool ok = (fputc(state, mark) != EOF);
-    ok = (fclose(mark) == 0) && ok;
-    s_mark_present = true;    // файл есть, даже если байт не записался
-    s_mark_state = ok ? state : MARK_DELIVERED;
-    return ok;
+    return s_epoch_ready;
+}
+
+static void next_epoch(char state)
+{
+    if (!s_epoch || s_epoch == UINT64_MAX) {
+        s_epoch = (uint64_t)esp_random() << 32;
+        s_epoch |= esp_random();
+        if (!s_epoch || s_epoch == UINT64_MAX) s_epoch = 1;
+    } else {
+        ++s_epoch;
+    }
+    s_mark_state = state;
+    s_epoch_ready = s_mark_present = false;
+    s_epoch_retry = true;
+}
+
+static bool snapshot_current(uint32_t gen)
+{
+    SPEC_LOCK();
+    bool current = gen == s_reset_gen;
+    SPEC_UNLOCK();
+    return current && ensure_epoch();
 }
 
 static void reset_state_zero(void)
@@ -933,41 +913,23 @@ static void reset_state_zero(void)
     s_spectrum.lost_impulses = 0;
     s_spectrum.pulse_width = 0;
     s_spectrum.valid = false;
+    s_pair_pending = false;
+    s_prev_dev_total = 0;
+    s_prev_dev_exact = false;
+    s_retry_inflight = false;
     if (s_base_bins) memset(s_base_bins, 0, SPECTRUM_CHANNELS * sizeof(uint32_t));
     s_base_time_sec = 0;
     s_base_total_counts = 0;
     SPEC_UNLOCK();
 }
 
-static void reset_impl(char mark_state);
-
-void spectrum_reset(void)             { reset_impl(MARK_DELIVERED); }
-void spectrum_reset_undelivered(void) { reset_impl(MARK_PENDING); }
-
-static void reset_impl(char mark_state)
+// MARK_LOCK serializes intent, USB submission and publication. The pending
+// marker precedes USB traffic. A failed intent write has no RAM or USB effects.
+static void reset_commit_locked(void)
 {
-    // AUD-ASW126 #1/#12: httpd must not fclose autosave FILE* or write s_stage_*.
-    // CDC drops an in-flight sweep via s_reset_gen; main consumes abort.
+    s_tmp_protected = false;
     spectrum_autosave_abort();
-    // Метка reset.mark (живой тест 1.2.29): пока её не снял автосейв снимка нового
-    // gen, restore при старте не берёт ни current.bin/.tmp, ни bk_* — все они ДО
-    // сброса (unlink .tmp отказывает EBUSY, пока порционный автосейв держит его
-    // открытым). Н-6: метка и gen++ — ДО удаления файлов (обрыв питания между ними
-    // больше не воскрешает спектр); MARK_LOCK держится до конца — снятие метки
-    // (reset_mark_clear_if_current) не вклинится между созданием и gen++.
-    MARK_LOCK();
-    bool mark_ok = reset_mark_create(mark_state);
     reset_state_zero();
-    // #FW-58 (issue #24): unlink the already-committed autosave file HERE, not only
-    // via the deferred spectrum_autosave_consume_abort() on the next main-loop tick
-    // (up to ~60 s, or longer if consume is starved). AUTOSAVE_FILE is the rename()
-    // target, distinct from AUTOSAVE_TMP_FILE and from the writer-owned s_as_fp/
-    // s_as_snap state — removing it here is metadata-only and does not race the
-    // sliced writer. Without this, Reset (handle_reset httpd handler answers
-    // "ok":true immediately) followed by a reboot/power cut inside the deferred
-    // window left current.bin on flash; spectrum_restore_autosave() at boot then
-    // silently resurrected the pre-reset spectrum — the Reset undid itself.
-    s_as_last.have = false;   // 1.2.36 P1: current.bin удаляется — следующая запись обязательна
     if (unlink(AUTOSAVE_FILE) != 0 && errno != ENOENT)
         ESP_LOGW(TAG, "Reset: current.bin unlink failed (errno=%d)", errno);
     // F2 (итоговое ревью 25.09): restore_resolve() читает current.bin.tmp как
@@ -989,11 +951,123 @@ static void reset_impl(char mark_state)
     // «Reset обязан удалить всё, что могло бы быть прочитано»).
     if (unlink(BASE_TMP_FILE) != 0 && errno != ENOENT)
         ESP_LOGW(TAG, "Reset: base.bin.tmp unlink failed (errno=%d)", errno);
-    // Н-3.2: ФС могла быть полна — после удаления файлов место есть.
-    if (!mark_ok && !(mark_ok = reset_mark_create(mark_state)))
-        ESP_LOGE(TAG, "Reset: reset.mark create failed (errno=%d) — reboot before next autosave "
-                 "may restore pre-reset spectrum", errno);
+}
+
+static uint64_t reset_new_epoch(void)
+{
+    if (s_epoch && s_epoch != UINT64_MAX) return s_epoch + 1;
+    uint64_t id = (uint64_t)esp_random() << 32;
+    id |= esp_random();
+    return id && id != s_epoch ? id : 1;
+}
+
+bool spectrum_reset_uncertain(void)
+{
+    MARK_LOCK();
+    bool v = !s_epoch_ready || s_mark_state == MARK_INFLIGHT || s_mark_state == MARK_PENDING;
     MARK_UNLOCK();
+    return v;
+}
+
+static const char *reset_delivery_locked(void)
+{
+    return !s_epoch_ready ? "storage_error" : !s_mark_present ? "none" :
+        s_mark_state == MARK_QUEUED ? "queued" :
+        s_mark_state == MARK_DELIVERED ? "sent" : "uncertain";
+}
+
+const char *spectrum_reset_delivery(void)
+{
+    if (s_reset_transmitting) return "inflight";
+    MARK_LOCK();
+    const char *state = reset_delivery_locked();
+    MARK_UNLOCK();
+    return state;
+}
+
+// Lock order MARK -> TX. Never wait for storage or USB with SPEC held.
+// Q means no OUT attempted. I preserves the current snapshot epoch, including
+// zero on first use. Neither a failed OUT nor a power cut in I permits replay.
+uint32_t spectrum_usb_session(void)
+{
+    return s_usb_session;
+}
+
+static int spectrum_reset_send_bound(const uint8_t *packet, size_t len, bool defer,
+                                     const uint32_t *retry_gen, const uint32_t *session)
+{
+    MARK_LOCK();
+    bool queued = s_mark_present && s_mark_state == MARK_QUEUED;
+    if (retry_gen && (!queued || *retry_gen != spectrum_reset_gen())) {
+        MARK_UNLOCK();
+        return RESET_SUPERSEDED;
+    }
+    if (!packet && (s_mark_state == MARK_INFLIGHT || s_mark_state == MARK_PENDING)) {
+        MARK_UNLOCK();
+        return RESET_UNCERTAIN;
+    }
+    if (!ensure_epoch()) {
+        MARK_UNLOCK();
+        return RESET_STORAGE_ERROR;
+    }
+    if (!packet || !usb_host_cdc_reset_begin()) {
+        if (!defer || retry_gen) {
+            MARK_UNLOCK();
+            return -1;
+        }
+        if (!queued || packet) {
+            uint64_t next = reset_new_epoch();
+            if (!marker_store(MARK_QUEUED, next)) {
+                MARK_UNLOCK();
+                return RESET_STORAGE_ERROR;
+            }
+            s_epoch = next;
+            s_mark_state = MARK_QUEUED;
+            s_mark_present = true;
+            reset_commit_locked();
+        }
+        usb_host_cdc_request_rst();
+        MARK_UNLOCK();
+        return -1;
+    }
+    // The TX reservation prevents teardown between this check and the OUT.
+    if (session && *session != spectrum_usb_session()) {
+        usb_host_cdc_reset_end(NULL, 0);
+        MARK_UNLOCK();
+        return RESET_SUPERSEDED;
+    }
+    if (!marker_store(MARK_INFLIGHT, s_epoch)) {
+        usb_host_cdc_reset_end(NULL, 0);
+        MARK_UNLOCK();
+        return RESET_STORAGE_ERROR;
+    }
+    s_mark_present = true;
+    s_mark_state = MARK_INFLIGHT;
+    SPEC_LOCK(); s_retry_inflight = true; SPEC_UNLOCK();
+    s_reset_transmitting = 1;
+    int rc = usb_host_cdc_reset_end(packet, len);
+    s_reset_transmitting = 0;
+    uint64_t next = reset_new_epoch();
+    if (rc || !marker_store(MARK_DELIVERED, next)) {
+        SPEC_LOCK(); s_retry_inflight = false; SPEC_UNLOCK();
+        MARK_UNLOCK();
+        return rc ? RESET_UNCERTAIN : RESET_FINALIZE_ERROR;
+    }
+    s_epoch = next;
+    s_mark_state = MARK_DELIVERED;
+    reset_commit_locked();
+    MARK_UNLOCK();
+    return 0;
+}
+
+int spectrum_reset_send_tcp(const uint8_t *packet, size_t len, uint32_t session)
+{
+    return spectrum_reset_send_bound(packet, len, false, NULL, &session);
+}
+
+int spectrum_reset_send(const uint8_t *packet, size_t len, bool defer, const uint32_t *retry_gen)
+{
+    return spectrum_reset_send_bound(packet, len, defer, retry_gen, NULL);
 }
 
 // ВНИМАНИЕ: возвращают сырой указатель на разделяемое состояние БЕЗ лока.
@@ -1003,13 +1077,37 @@ static void reset_impl(char mark_state)
 const spectrum_data_t *spectrum_get_current(void) { return &s_spectrum; }
 const device_info_t   *spectrum_get_device_info(void) { return &s_device_info; }
 
-// 1.2.36 OPT-1: живое время по снимку sp и device_info (одна формула — live_time.h). device_info
-// читается без замка, как и раньше в обеих прежних копиях (спека §3 F «не чинить в этом коммите»).
+void spectrum_get_status(spectrum_status_t *out)
+{
+    // In-flight transmission cannot commit new counters while SPEC is held.
+    // Otherwise take MARK before SPEC, in the same order as the reset writer.
+    SPEC_LOCK();
+    bool sending = s_reset_transmitting;
+    if (!sending) {
+        SPEC_UNLOCK();
+        MARK_LOCK();
+        SPEC_LOCK();
+    }
+    out->reset_delivery = sending ? "inflight" : reset_delivery_locked();
+    out->backup_io_skipped = s_backup_io_skipped;
+    out->total_counts = s_spectrum.total_counts;
+    out->total_time_sec = s_spectrum.total_time_sec;
+    out->cpu_load = s_spectrum.cpu_load;
+    out->valid = s_spectrum.valid;
+    out->base_time = s_base_time_sec;
+    out->base_counts = s_base_total_counts;
+    out->dev_resets = s_dev_resets;
+    out->reset_unconfirmed = s_reset_unconfirmed;
+    out->device = s_device_info;
+    SPEC_UNLOCK();
+    if (!sending) MARK_UNLOCK();
+}
+
 float spectrum_compute_live_time(const spectrum_data_t *sp)
 {
-    const device_info_t *di = &s_device_info;
+    SPEC_LOCK(); device_info_t di = s_device_info; SPEC_UNLOCK();
     return live_time_calc(sp->total_time_sec, sp->total_counts, sp->lost_impulses,
-                          di->valid, di->rise, di->fall, di->freq);
+                          di.valid, di.rise, di.fall, di.freq);
 }
 
 // Атомарный снимок спектра под локом — для сетевых читателей (export/spectrum).
@@ -1100,9 +1198,9 @@ uint32_t spectrum_session_req(void)
 
 bool spectrum_reset_still_undelivered(uint32_t pending_gen)
 {
-    SPEC_LOCK();
-    bool v = spectrum_reset_pending_valid(&s_reset_gate, pending_gen, s_reset_gen);
-    SPEC_UNLOCK();
+    MARK_LOCK();
+    bool v = s_mark_present && s_mark_state == MARK_QUEUED && pending_gen == spectrum_reset_gen();
+    MARK_UNLOCK();
     return v;
 }
 
@@ -1110,7 +1208,13 @@ bool spectrum_reset_still_undelivered(uint32_t pending_gen)
 // той же задаче, что ставит штамп STAT: хвост кольца старого сеанса уже выброшен.
 void spectrum_usb_session_bump(void)
 {
-    SPEC_LOCK(); s_usb_session++; SPEC_UNLOCK();
+    // RX owns the staging state. A continuation from the next connection
+    // cannot complete a sweep begun on the previous connection.
+    spectrum_hist_stage_reset(&s_hist_stage);
+    SPEC_LOCK();
+    s_stat_stage.tag.fresh = false;
+    s_usb_session++;
+    SPEC_UNLOCK();
 }
 
 // #MON-1: атомарная пара (total_counts, total_time_sec) под тем же SPEC_LOCK,
@@ -1147,7 +1251,7 @@ float spectrum_get_t1(void)
 
 bool spectrum_reset_mark_undelivered(void)
 {
-    MARK_LOCK(); bool p = s_mark_present && s_mark_state == MARK_PENDING; MARK_UNLOCK();
+    MARK_LOCK(); bool p = s_mark_present && s_mark_state == MARK_QUEUED; MARK_UNLOCK();
     return p;
 }
 
@@ -1176,7 +1280,7 @@ int spectrum_save_to_flash(void)
 
     size_t total = 0, used = 0;
     esp_littlefs_info("storage", &total, &used);
-    if (total - used < AUTOSAVE_RESERVE + sizeof(spectrum_data_t)) {
+    if (used > total || total - used < AUTOSAVE_RESERVE + sizeof(spectrum_data_t)) {
         ESP_LOGW(TAG, "Save rejected: free=%zu < reserve=%d", total - used, AUTOSAVE_RESERVE);
         free(snap);
         return -2;
@@ -1198,7 +1302,7 @@ int spectrum_save_to_flash(void)
     f = fopen(path, "wb");
     if (!f) { ESP_LOGE(TAG, "Cannot create %s", path); free(snap); return -3; }
     size_t wr = fwrite(snap, sizeof(*snap), 1, f);
-    int fc = fclose(f);
+    int fc = snapshot_close(f, path, sizeof(*snap)) ? 0 : -1;
     if (wr != 1 || fc != 0) {
         ESP_LOGE(TAG, "Write to %s failed (wr=%zu fc=%d), removing", path, wr, fc);
         remove(path);
@@ -1215,13 +1319,14 @@ int spectrum_save_to_flash(void)
 // не проверяя границу: повреждённая ячейка LittleFS с calib_order=1000 дала бы
 // чтение далеко за массивом из CALIB_COEFFS элементов. Совпадение размера файла
 // со структурой (проверяется у вызывающих) целостности ПОЛЕЙ не гарантирует.
+_Static_assert(CALIB_COEFFS == 5, "update Rust calibration contract");
 static void sanitize_loaded(spectrum_data_t *out)
 {
-    if (out->calib_order < 0 || out->calib_order >= CALIB_COEFFS) {
+    if (!wf_restore_calibration_valid(out->calib_order, true)) {
         if (out->calib_valid)
             ESP_LOGW(TAG, "loaded spectrum: calib_order=%d out of range, calibration dropped",
                      out->calib_order);
-        out->calib_order = 0;
+        out->calib_order = wf_restore_calibration_order(out->calib_order);
         out->calib_valid = false;
     }
     out->serial_number[sizeof(out->serial_number) - 1] = '\0';  // строка из файла
@@ -1282,7 +1387,9 @@ static void cleanup_orphan_import_tmp(void)
 // Собирает идентификаторы снимков каталога. Возвращает число найденных, либо -1
 // при ошибке открытия каталога. Файлы, не подходящие под шаблон (в т.ч. чужие
 // .bak), пропускаются и в ротацию не попадают.
-static int backup_scan(backup_id_t *out, int cap)
+// Keep only the newest cap identifiers below an exclusive upper bound.
+// Directory order is arbitrary. Rotation also uses this bounded selection.
+static int backup_scan_before(backup_id_t *out, int cap, const backup_id_t *before)
 {
     DIR *dir = opendir(BACKUP_DIR);
     if (!dir) return -1;
@@ -1291,15 +1398,27 @@ static int backup_scan(backup_id_t *out, int cap)
     while ((de = readdir(dir)) != NULL) {
         backup_id_t id;
         if (!backup_parse_name(de->d_name, &id)) continue;
+        if (before && backup_id_cmp(&id, before) >= 0) continue;
         if (n < cap) out[n] = id;
-        n++;                       // считаем и сверх cap — вызывающий увидит переполнение
+        else if (cap > 0) {
+            int oldest = 0;
+            for (int i = 1; i < cap; i++)
+                if (backup_id_cmp(out+i, out+oldest) < 0) oldest = i;
+            if (backup_id_cmp(&id, out+oldest) > 0) out[oldest] = id;
+        }
+        ++n;
     }
     closedir(dir);
     return n;
 }
 
+static int backup_scan(backup_id_t *out, int cap)
+{
+    return backup_scan_before(out, cap, NULL);
+}
+
 // P2 (второе независимое ревью 9453113): атомарная запись spectrum_data_t —
-// общий хелпер для autosave (current.bin) и резервных снимков (bk_*.bin).
+// Keep the original raw format for manual imports.
 // tmp_path обязан быть уникален для вызывающего. true при успехе; при любой
 // неудаче tmp_path подчищен (unlink), final_path не тронут.
 static bool atomic_write_snapshot(const char *tmp_path, const char *final_path,
@@ -1309,10 +1428,29 @@ static bool atomic_write_snapshot(const char *tmp_path, const char *final_path,
     FILE *f = fopen(tmp_path, "wb");
     if (!f) return false;
     size_t wr = fwrite(data, sizeof(*data), 1, f);
-    int cl = fclose(f);
-    if (wr != 1 || cl != 0) { unlink(tmp_path); return false; }
+    bool closed = snapshot_close(f, tmp_path, sizeof(*data));
+    if (wr != 1 || !closed) { unlink(tmp_path); return false; }
     if (rename(tmp_path, final_path) != 0) { unlink(tmp_path); return false; }
     return true;
+}
+
+// MARK_LOCK covers the generation check, write and replacement. No reset
+// can tag a previously captured payload with the next generation.
+static bool write_epoch_snapshot(const char *tmp, const char *path,
+                                 const spectrum_data_t *data, uint32_t gen, uint32_t body_crc)
+{
+    MARK_LOCK();
+    bool ok = false;
+    if (snapshot_current(gen) && (strcmp(tmp, AUTOSAVE_TMP_FILE) || promote_recovered_tmp())) {
+        FILE *f = fopen(tmp, "wb");
+        if (f) {
+            bool wrote = fwrite(data, PAIR_BYTES, 1, f) == 1;
+            ok = snapshot_pair_finish(f, tmp, data, s_epoch, body_crc) && wrote && rename(tmp, path) == 0;
+            if (!ok) unlink(tmp);
+        }
+    }
+    MARK_UNLOCK();
+    return ok;
 }
 
 // 1.2.31 импорт фона: sp уже проверен spectrum_import_decode(); вызывать под http_io_gate (как «Сохранить»).
@@ -1322,7 +1460,7 @@ int spectrum_import_to_flash(const spectrum_data_t *sp)
 {
     size_t total = 0, used = 0;
     esp_littlefs_info("storage", &total, &used);
-    if (total - used < AUTOSAVE_RESERVE + sizeof(spectrum_data_t)) {
+    if (used > total || total - used < AUTOSAVE_RESERVE + sizeof(spectrum_data_t)) {
         ESP_LOGW(TAG, "Import rejected: free=%zu < reserve=%d", total - used, AUTOSAVE_RESERVE);
         return -2;
     }
@@ -1337,26 +1475,29 @@ int spectrum_import_to_flash(const spectrum_data_t *sp)
 
 int spectrum_backup_save(uint32_t sess, uint32_t seq, int keep, uint32_t expect_req)
 {
+    // A skipped backup may be the only good copy. Preserve it until reboot.
+    if (s_backup_io_skipped) return -3;
     if (keep <= 0) return -1;
 
     // Место проверяем ПЕРВЫМ делом: при заполненном разделе отказ должен стоить
-    // одного вызова esp_littlefs_info, а не malloc(33 КБ) + SPEC_LOCK + обход
+    // одного вызова esp_littlefs_info, а не malloc(PAIR_BYTES) + SPEC_LOCK + обход
     // каталога на каждой безнадёжной попытке (планировщик повторяет раз в тик).
     size_t total = 0, used = 0;
     esp_littlefs_info("storage", &total, &used);
-    if (total - used < AUTOSAVE_RESERVE + sizeof(spectrum_data_t)) {
+    if (used > total || total - used < AUTOSAVE_RESERVE + PAIR_FILE_BYTES) {
         ESP_LOGW(TAG, "backup rejected: free=%zu < reserve=%d", total - used, AUTOSAVE_RESERVE);
         return -2;
     }
 
     // Снимок берём ДО ротации: если спектра нет, удалять старые незачем.
-    spectrum_data_t *snap = malloc(sizeof(*snap));
+    spectrum_data_t *snap = malloc(PAIR_BYTES);
     if (!snap) return -3;
     SPEC_LOCK();
-    if (!s_spectrum.valid) { SPEC_UNLOCK(); free(snap); return -1; }
+    if (!s_spectrum.valid || !s_base_bins) { SPEC_UNLOCK(); free(snap); return -1; }
     if (!session_snap_current(s_sess_req, expect_req)) { SPEC_UNLOCK(); free(snap); return -5; }  // Сброс после решения: снимок нового объекта не под старым номером
     s_spectrum.saved_at = time(NULL);
-    memcpy(snap, &s_spectrum, sizeof(*snap));
+    capture_pair_locked(snap);
+    uint32_t snap_gen = s_reset_gen;
     SPEC_UNLOCK();
 
     // Сериализация писателей LittleFS: тот же лок, что берут autosave, калибровка
@@ -1368,7 +1509,7 @@ int spectrum_backup_save(uint32_t sess, uint32_t seq, int keep, uint32_t expect_
         return -4;                      // занято другим писателем — повторим позже
     }
 
-    // Ротация до записи — освобождаем место под новый файл.
+    // Plan against the old directory. Remove only after publication.
     //
     // Массивы static, а не на стеке: 2 × 40 × 8 Б = 640 Б, а main-task, откуда
     // приходит планировщик, имеет самый маленький стек среди задач с флеш-вводом
@@ -1401,10 +1542,23 @@ int spectrum_backup_save(uint32_t sess, uint32_t seq, int keep, uint32_t expect_
         free(snap);
         return -3;
     }
+    // P2: tmp+rename (write_epoch_snapshot) — обрыв питания портит только
+    // tmp, боевое имя bk_<sess>_<seq>.bin либо целое, либо отсутствует;
+    // обрезанный файл под боевым именем раньше навсегда занимал слот ротации.
+    char path[80], tmp_path[88];
+    snprintf(path, sizeof(path), "%s/" BACKUP_NAME_FMT, BACKUP_DIR, sess, seq);
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    if (!write_epoch_snapshot(tmp_path, path, snap, snap_gen, imp_crc32((const uint8_t *)snap, PAIR_BYTES, 0))) {
+        ESP_LOGE(TAG, "backup: write %s failed (errno=%d)", path, errno);
+        flash_quiet_writer_unlock();
+        free(snap);
+        return -3;
+    }
     int nfail = 0;
     for (int i = 0; i < ndel; i++) {
         char p[80];
         snprintf(p, sizeof(p), "%s/" BACKUP_NAME_FMT, BACKUP_DIR, del[i].sess, del[i].seq);
+        if (!strcmp(p, path)) continue;
         if (remove(p) != 0) {
             nfail++;
             ESP_LOGW(TAG, "backup: cannot remove %s (errno=%d)", p, errno);
@@ -1413,25 +1567,11 @@ int spectrum_backup_save(uint32_t sess, uint32_t seq, int keep, uint32_t expect_
         }
     }
     if (nfail > 0 && ndel - nfail == 0) {
-        // Ни один файл не удалён, хотя план требовал: место под новый снимок не
-        // освободилось. Пишем — каталог вырастет сверх keep; молчать нельзя,
-        // иначе рост выглядел бы как «ротация работает».
+        // New file is already committed. A failed rotation can exceed keep.
         ESP_LOGE(TAG, "backup: rotation removed nothing of %d planned — dir will exceed keep=%d",
                  ndel, keep);
     }
 
-    // P2: tmp+rename (atomic_write_snapshot) — обрыв питания портит только
-    // tmp, боевое имя bk_<sess>_<seq>.bin либо целое, либо отсутствует;
-    // обрезанный файл под боевым именем раньше навсегда занимал слот ротации.
-    char path[80], tmp_path[88];
-    snprintf(path, sizeof(path), "%s/" BACKUP_NAME_FMT, BACKUP_DIR, sess, seq);
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
-    if (!atomic_write_snapshot(tmp_path, path, snap)) {
-        ESP_LOGE(TAG, "backup: write %s failed (errno=%d)", path, errno);
-        flash_quiet_writer_unlock();
-        free(snap);
-        return -3;
-    }
     flash_quiet_writer_unlock();
     ESP_LOGI(TAG, "backup: saved %s (%" PRIu32 " counts, %" PRIu32 "s, keep=%d, rotated=%d)",
              path, snap->total_counts, snap->total_time_sec, keep, ndel);
@@ -1439,19 +1579,38 @@ int spectrum_backup_save(uint32_t sess, uint32_t seq, int keep, uint32_t expect_
     return 0;
 }
 
-int spectrum_backup_load(const char *name, spectrum_data_t *out)
+static int backup_load_epoch(const char *name, spectrum_data_t *out, const uint64_t *expected)
 {
     backup_id_t id;
     if (!out || !backup_parse_name(name, &id)) return -1;   // защита от "../" и мусора
     char path[80];
     snprintf(path, sizeof(path), "%s/" BACKUP_NAME_FMT, BACKUP_DIR, id.sess, id.seq);
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-    size_t rd = fread(out, 1, sizeof(*out), f);
-    fclose(f);
-    if (rd != sizeof(*out)) return -1;
+    bool paired;
+    spectrum_data_t *scratch = expected ? s_boot_base : malloc(sizeof(*out));
+    bool ok;
+    if (expected) {
+        bool error;
+        ok = snapshot_pair_read_checked(path, out, expected, scratch, &paired, &error);
+        if (error) {
+            ok = snapshot_pair_read_checked(path, out, expected, scratch, &paired, &error);
+            if (!ok) {
+                s_backup_io_skipped = true;
+                ESP_LOGW(TAG, "Backup skipped after read error: %s", name);
+            }
+        }
+    } else {
+        ok = snapshot_pair_read(path, out, expected, scratch, &paired);
+    }
+    if (!expected) free(scratch);
+    if (!ok) return -1;
+    if (expected) s_restored_pair = paired;
     sanitize_loaded(out);      // те же гарантии, что и для ручных spec_NNNN.bin
     return 0;
+}
+
+int spectrum_backup_load(const char *name, spectrum_data_t *out)
+{
+    return backup_load_epoch(name, out, NULL);
 }
 
 uint32_t spectrum_backup_max_session(void)
@@ -1642,38 +1801,31 @@ static size_t s_as_off;
 static size_t s_as_total;
 static int s_as_slices;
 static int64_t s_as_t0;
-static int s_as_fail_streak;
+static _Atomic int s_as_fail_streak;
 static int64_t s_as_last_ok_us;
-static uint32_t s_as_writes;   // 1.2.36 Commit 0: успешные one-shot записи current.bin (наблюдаемость, /api/system autosave_writes)
-static volatile bool s_as_abort;
-static volatile bool s_as_abort_unlink;   // П-6: abort от Сброса — удалить и current.bin
+static _Atomic uint32_t s_as_writes;   // 1.2.36 Commit 0: успешные one-shot записи current.bin (наблюдаемость, /api/system autosave_writes)
+#include <stdatomic.h>
+static _Atomic unsigned s_as_abort;
 
+static uint32_t s_as_folds, s_as_crc;
 static uint32_t s_as_snap_gen;   // s_reset_gen на момент снимка порционного автосейва
 
-// Метку RESET_MARK_FILE снимает только сохранённый снимок, сделанный ПОСЛЕ
-// последнего Reset (gen совпал); под MARK_LOCK — как её создание в spectrum_reset
-// (Н-5: файловая операция вне SPEC_LOCK, под ним только чтение gen).
-static void reset_mark_clear_if_current(uint32_t snap_gen)
+// Do not remove the epoch: old backups must remain ineligible at next boot.
+static void reset_mark_clear_if_current(uint32_t gen)
 {
     MARK_LOCK();
-    SPEC_LOCK();
-    bool current = (snap_gen == s_reset_gen);
-    SPEC_UNLOCK();
-    if (current && s_mark_present) {
-        if (unlink(RESET_MARK_FILE) == 0 || errno == ENOENT) {
-            s_mark_present = false;
-            ESP_LOGI(TAG, "reset.mark cleared: post-reset spectrum saved");
-        } else {
-            ESP_LOGW(TAG, "reset.mark unlink failed (errno=%d), retry on next autosave", errno);
-        }
-    }
+    // Snapshot publication says nothing about USB submission. Only retry
+    // conversion of legacy metadata, preserving its state.
+    if (s_epoch_retry) (void)snapshot_current(gen);
     MARK_UNLOCK();
 }
 
 static void autosave_cleanup_failed(void)
 {
     if (s_as_fp) { fclose(s_as_fp); s_as_fp = NULL; }
-    unlink(AUTOSAVE_TMP_FILE);
+    MARK_LOCK();
+    if (s_epoch_ready && !s_tmp_protected) unlink(AUTOSAVE_TMP_FILE);
+    MARK_UNLOCK();
     if (s_as_snap) { free(s_as_snap); s_as_snap = NULL; }
     s_as_off = s_as_total = 0;
     s_as_slices = 0;
@@ -1687,7 +1839,7 @@ void spectrum_autosave_note_fail(void)
 void spectrum_autosave_note_ok(void)
 {
     s_as_fail_streak = 0;
-    s_as_last_ok_us = esp_timer_get_time();
+    SPEC_LOCK(); s_as_last_ok_us = esp_timer_get_time(); SPEC_UNLOCK();
 }
 
 uint32_t spectrum_autosave_writes(void)
@@ -1707,8 +1859,9 @@ int spectrum_autosave_fail_streak(void)
 
 int spectrum_autosave_age_sec(void)
 {
-    if (s_as_last_ok_us <= 0) return -1;
-    int64_t age = (esp_timer_get_time() - s_as_last_ok_us) / 1000000;
+    SPEC_LOCK(); int64_t last = s_as_last_ok_us; SPEC_UNLOCK();
+    if (last <= 0) return -1;
+    int64_t age = (esp_timer_get_time() - last) / 1000000;
     if (age < 0) return -1;
     if (age > 86400 * 365) return (int)(86400 * 365);
     return (int)age;
@@ -1721,49 +1874,34 @@ bool spectrum_autosave_in_progress(void)
 
 void spectrum_autosave_abort_keep(void)
 {
-    s_as_abort = true;
-    if (s_as_snap || s_as_fp)
-        ESP_LOGW(TAG, "autosave abort requested (consume on main)");
+    atomic_fetch_or(&s_as_abort, 1u);
 }
 
-// П-6 (release-gate 1.2.29): current.bin удаляет только abort от Сброса; OTA и
-// одноразовый автосейв (main.c) прерывают запись, НЕ трогая сохранённый спектр.
 void spectrum_autosave_abort(void)
 {
-    s_as_abort_unlink = true;
-    spectrum_autosave_abort_keep();
+    atomic_fetch_or(&s_as_abort, 2u);
 }
 
 void spectrum_autosave_consume_abort(void)
 {
-    if (!s_as_abort) return;
-    s_as_abort = false;
-    bool unlink_main = s_as_abort_unlink;
-    s_as_abort_unlink = false;
-    if (s_as_snap || s_as_fp)
-        ESP_LOGW(TAG, "autosave aborted mid-write (tmp discarded)");
+    unsigned request = atomic_exchange(&s_as_abort, 0u);
+    if (!request) return;
+    // Reset owns current.bin under MARK_LOCK. Deferred removal could erase
+    // a newer post-reset commit, so only discard the writer's private state.
+    if (request & 2u) s_as_last.have = false;
     autosave_cleanup_failed();
-    // #FW-58 (issue #24): check the result instead of logging unconditional success.
-    // ENOENT is the expected/common case now that spectrum_reset() already unlinks
-    // synchronously — not an error. Any other errno means current.bin is still on
-    // flash and this pass will NOT retry (s_as_abort is already cleared above), so
-    // it must be visible, not silently claimed as done.
-    if (!unlink_main)
-        return;
-    s_as_last.have = false;   // 1.2.36 P1: current.bin удаляется
-    if (unlink(AUTOSAVE_FILE) == 0)
-        ESP_LOGI(TAG, "autosave consume: current.bin unlinked");
-    else if (errno != ENOENT)
-        ESP_LOGW(TAG, "autosave consume: current.bin unlink failed (errno=%d)", errno);
 }
 
 void spectrum_autosave_yield(void)
 {
     if (!s_as_snap) return;
     if (s_as_fp) {
-        fflush(s_as_fp);
-        fclose(s_as_fp);
+        bool ok = snapshot_close(s_as_fp, AUTOSAVE_TMP_FILE, s_as_off);
         s_as_fp = NULL;
+        if (!ok) {
+            autosave_cleanup_failed();
+            return;
+        }
     }
     ESP_LOGI(TAG, "autosave yielded (off=%zu/%zu, tmp kept)", s_as_off, s_as_total);
 }
@@ -1800,8 +1938,10 @@ bool spectrum_autosave_begin(void)
             return false;
         }
         sd14_set_phase(SD14_AS_OPEN);
-        FILE *f = fopen(AUTOSAVE_TMP_FILE, "ab");
+        FILE *f = snapshot_length(AUTOSAVE_TMP_FILE, s_as_off)
+                  ? fopen(AUTOSAVE_TMP_FILE, "ab") : NULL;
         if (!f) {
+            autosave_cleanup_failed();
             flash_quiet_writer_unlock();
             http_io_gate_leave();
             ESP_LOGE(TAG, "Autosave tmp reopen failed");
@@ -1815,12 +1955,14 @@ bool spectrum_autosave_begin(void)
     /* fopen/unlink of tmp can take 100–160 ms — only in post-commit quiet. */
     if (usb_host_cdc_is_connected() && !flash_quiet_can_start_slice())
         return false;
-    spectrum_data_t *snap = malloc(sizeof(*snap));
+    spectrum_data_t *snap = malloc(PAIR_BYTES);
     if (!snap) return false;
     SPEC_LOCK();
-    if (!s_spectrum.valid) { SPEC_UNLOCK(); free(snap); return false; }
-    memcpy(snap, &s_spectrum, sizeof(*snap));
+    if (!s_spectrum.valid || !s_base_bins) { SPEC_UNLOCK(); free(snap); return false; }
+    capture_pair_locked(snap);
     s_as_snap_gen = s_reset_gen;
+    s_as_folds = s_dev_resets;
+    s_as_crc = 0;
     SPEC_UNLOCK();
 
     if (!http_io_gate_try_enter()) {
@@ -1832,10 +1974,12 @@ bool spectrum_autosave_begin(void)
         free(snap);
         return false;
     }
-    unlink(AUTOSAVE_TMP_FILE);
+    MARK_LOCK();
+    bool ready = snapshot_current(s_as_snap_gen) && promote_recovered_tmp();
     sd14_set_phase(SD14_AS_OPEN);
     int64_t t_open0 = esp_timer_get_time();
-    FILE *f = fopen(AUTOSAVE_TMP_FILE, "wb");
+    FILE *f = ready ? fopen(AUTOSAVE_TMP_FILE, "wb") : NULL;
+    MARK_UNLOCK();
     int64_t open_us = esp_timer_get_time() - t_open0;
     flash_quiet_writer_unlock();
     http_io_gate_leave();
@@ -1846,20 +1990,20 @@ bool spectrum_autosave_begin(void)
     }
 #if HIST_DROP_I2_SPLIT_TIMING || HIST_DROP_DIAG
     ESP_LOGI(TAG, "autosave begin open_us=%lld bytes=%zu",
-             (long long)open_us, sizeof(*snap));
+             (long long)open_us, PAIR_BYTES);
 #else
     (void)open_us;
 #endif
     s_as_snap = snap;
     s_as_fp = f;
     s_as_off = 0;
-    s_as_total = sizeof(*snap);
+    s_as_total = PAIR_BYTES;
     s_as_slices = 0;
     s_as_t0 = esp_timer_get_time();
     return true;
 }
 
-void spectrum_autosave_pump(void)
+static void autosave_pump_step(void)
 {
     if (s_as_abort) {
         spectrum_autosave_consume_abort();
@@ -1876,26 +2020,25 @@ void spectrum_autosave_pump(void)
             return;
         }
         sd14_set_phase(SD14_AS_COMMIT);
-        fflush(s_as_fp);
-        if (fclose(s_as_fp) != 0) {
+        MARK_LOCK();
+        bool ok = snapshot_current(s_as_snap_gen) && !s_as_abort;
+        if (ok) {
+            ok = snapshot_pair_finish(s_as_fp, AUTOSAVE_TMP_FILE, s_as_snap, s_epoch, s_as_crc);
             s_as_fp = NULL;
-            flash_quiet_writer_unlock();
-            http_io_gate_leave();
-            ESP_LOGE(TAG, "autosave fclose failed");
-            autosave_cleanup_failed();
-            return;
+            if (ok) ok = rename(AUTOSAVE_TMP_FILE, AUTOSAVE_FILE) == 0;
         }
-        s_as_fp = NULL;
-        if (rename(AUTOSAVE_TMP_FILE, AUTOSAVE_FILE) != 0) {
+        MARK_UNLOCK();
+        if (!ok) {
             flash_quiet_writer_unlock();
             http_io_gate_leave();
-            ESP_LOGE(TAG, "autosave rename failed");
+            spectrum_autosave_note_fail();
             autosave_cleanup_failed();
             return;
         }
         flash_quiet_writer_unlock();
         http_io_gate_leave();
         s_as_last.have = false;   // 1.2.36 P1: current.bin записан порционным путём — CRC последней одноразовой записи устарел
+        checkpoint_done(s_as_snap_gen, s_as_folds);
         reset_mark_clear_if_current(s_as_snap_gen);
         int64_t total_us = esp_timer_get_time() - s_as_t0;
         ESP_LOGI(TAG, "autosave complete slices=%d total_us=%lld",
@@ -1931,10 +2074,12 @@ void spectrum_autosave_pump(void)
         flash_quiet_writer_unlock();
         http_io_gate_leave();
         if (n != chunk) {
+            spectrum_autosave_note_fail();
             ESP_LOGE(TAG, "autosave slice fwrite failed off=%zu n=%zu", s_as_off, n);
             autosave_cleanup_failed();
             return;
         }
+        s_as_crc = imp_crc32((const uint8_t *)s_as_snap + s_as_off, n, s_as_crc);
         s_as_off += n;
         s_as_slices++;
 #if HIST_DROP_DIAG
@@ -1947,6 +2092,13 @@ void spectrum_autosave_pump(void)
         /* One slice that burned the guard → wait for next commit. */
         if (!flash_quiet_can_start_slice()) break;
     }
+}
+
+bool spectrum_autosave_pump(void)
+{
+    size_t before = s_as_off;
+    autosave_pump_step();
+    return !s_as_snap || before != s_as_off;
 }
 
 void spectrum_autosave(void)
@@ -1966,20 +2118,28 @@ void spectrum_autosave(void)
     }
     /* One-shot full write — safe when USB analyzer is silent/disconnected
      * (no 1 Hz burst). Used by offline path and as I2 timing baseline. */
-    spectrum_data_t *snap = malloc(sizeof(*snap));
-    if (!snap) return;
+    spectrum_data_t *snap = malloc(PAIR_BYTES);
+    if (!snap) { spectrum_autosave_note_fail(); return; }
     SPEC_LOCK();
-    if (!s_spectrum.valid) { SPEC_UNLOCK(); free(snap); return; }
-    memcpy(snap, &s_spectrum, sizeof(*snap));
-    uint32_t snap_gen = s_reset_gen;
+    if (!s_spectrum.valid || !s_base_bins) { SPEC_UNLOCK(); free(snap); return; }
+    capture_pair_locked(snap);
+    uint32_t snap_gen = s_reset_gen, folds = s_dev_resets;
     SPEC_UNLOCK();
 
     // 1.2.36 P1: байты снимка те же, что в последней успешной записи этим путём, и Сброса не было -> файл равен RAM.
-    // С-1 (gate pass1): пропуск сам повторяет снятие reset.mark (неудачный unlink иначе не повторялся бы никогда).
-    uint32_t snap_crc = imp_crc32((const uint8_t *)snap, sizeof(*snap), 0);
+    // Retry pending marker updates even when the payload has not changed.
+    uint32_t snap_crc = imp_crc32((const uint8_t *)snap, PAIR_BYTES, 0);
+    if (autosave_unchanged(&s_as_last, snap_crc, snap_gen)) {
+        MARK_LOCK();
+        bool match = snapshot_current(snap_gen) &&
+                     snapshot_pair_matches(AUTOSAVE_FILE, snap, s_epoch, snap_crc);
+        MARK_UNLOCK();
+        if (!match) s_as_last.have = false;
+    }
     if (autosave_skip_step(&s_as_last, snap_crc, snap_gen, reset_mark_clear_if_current)) {
         free(snap);
         spectrum_autosave_note_ok();
+        checkpoint_done(snap_gen, folds);
         s_as_skips++;
         ESP_LOGI(TAG, "autosave skipped: unchanged");
         return;
@@ -1989,19 +2149,14 @@ void spectrum_autosave(void)
         spectrum_autosave_note_fail();
         return;
     }
-    // P2 (второе независимое ревью 9453113): тот же atomic_write_snapshot,
-    // что и spectrum_backup_save() — не копия. Обрыв питания портит только
-    // tmp; current.bin остаётся прежним и годным для восстановления.
-    // #FW-8 I2 split-timing диагностика (open/write/close us, HIST_DROP_DIAG,
-    // default OFF) вместе с этим убрана — измеряла именно инлайновый путь,
-    // который здесь больше не существует; при необходимости меряется заново
-    // снаружи atomic_write_snapshot() (esp_timer_get_time() вокруг вызова).
-    if (!atomic_write_snapshot(AUTOSAVE_TMP_FILE, AUTOSAVE_FILE, snap)) {
+    if (!write_epoch_snapshot(AUTOSAVE_TMP_FILE, AUTOSAVE_FILE, snap, snap_gen, snap_crc)) {
+        spectrum_autosave_note_fail();
         ESP_LOGE(TAG, "Autosave write failed (errno=%d)", errno);
         s_as_last.have = false;   // 1.2.36 P1: отказ записи — состояние файла неизвестно
         http_io_gate_leave();
     } else {
         http_io_gate_leave();
+        checkpoint_done(snap_gen, folds);
         reset_mark_clear_if_current(snap_gen);
         spectrum_autosave_note_ok();
         s_as_writes++;
@@ -2012,14 +2167,14 @@ void spectrum_autosave(void)
 
 // Перебор уже отсканированного списка have[0..n-1] от самого нового к самому
 // старому (backup_newest_index); побитый кандидат пропускается молча.
-static bool restore_from_latest_backup_scanned(backup_id_t *have, int n, spectrum_data_t *out)
+static bool restore_backup_batch(backup_id_t *have, int n, spectrum_data_t *out)
 {
     while (n > 0) {
         int idx = backup_newest_index(have, n);
         if (idx < 0) break;
         char name[40];
         snprintf(name, sizeof(name), BACKUP_NAME_FMT, have[idx].sess, have[idx].seq);
-        if (spectrum_backup_load(name, out) == 0 && out->valid) {
+        if (backup_load_epoch(name, out, &s_epoch) == 0 && out->valid) {
             ESP_LOGW(TAG, "Restored autosave from backup %s: %" PRIu32 " counts, %" PRIu32 "s",
                      name, out->total_counts, out->total_time_sec);
             return true;
@@ -2031,36 +2186,65 @@ static bool restore_from_latest_backup_scanned(backup_id_t *have, int n, spectru
     return false;
 }
 
+static bool restore_from_latest_backup_scanned(backup_id_t *have, int n, spectrum_data_t *out)
+{
+    const int cap = BACKUP_KEEP_MAX * 2;
+    while (n > 0) {
+        int count = n < cap ? n : cap;
+        backup_id_t before = have[0];
+        for (int i = 1; i < count; ++i)
+            if (backup_id_cmp(have+i, &before) < 0) before = have[i];
+        if (restore_backup_batch(have, count, out)) return true;
+        if (n <= cap) break;
+        n = backup_scan_before(have, cap, &before);
+    }
+    return false;
+}
+
 // Читает файл целиком в *out; true только если размер точен и valid==true —
 // тот же критерий, что и раньше для current.bin, теперь общий для main/tmp.
 static bool load_valid_snapshot(const char *path, spectrum_data_t *out)
 {
-    FILE *f = fopen(path, "rb");
-    if (!f) return false;
-    size_t rd = fread(out, 1, sizeof(*out), f);
-    fclose(f);
-    if (rd != sizeof(*out) || !out->valid) return false;
+    if (!s_epoch_ready) return false;
+    bool retried = false;
+    for (;;) {
+        bool io_error;
+        bool ok = snapshot_pair_read_checked(path, out, &s_epoch, s_boot_base,
+                                              &s_restored_pair, &io_error);
+        uint32_t action = wf_read_action(ok, io_error, retried);
+        if (action == WF_USE) break;
+        if (action == WF_RETRY) {
+            retried = true;
+            continue;
+        }
+        if (action != WF_SKIP) {
+            s_epoch_ready = s_epoch_retry = false;
+            s_restore_status = "read_error";
+            ESP_LOGE(TAG, "Snapshot read failed twice; preserving main and tmp until reboot");
+        }
+        return false;
+    }
     sanitize_loaded(out);      // F-07: те же гарантии, что для bk_*/spec_NNNN.bin (:1191)
     return true;
 }
 
-// P0 review fix: один буфер (heap, у вызывающего), не три копии по источникам.
+// Boot only: reuse the live spectrum.
 // Лог для BACKUP уже дан restore_from_latest_backup_scanned. Вызывать под SPEC_LOCK.
 static void restore_apply(restore_source_t src, spectrum_data_t *data)
 {
     switch (src) {
     case RESTORE_SRC_MAIN:
-        s_spectrum = *data;
+        if (data != &s_spectrum) s_spectrum = *data;
         ESP_LOGI(TAG, "Restored autosave from current.bin: %" PRIu32 " counts, %" PRIu32 "s",
                  s_spectrum.total_counts, s_spectrum.total_time_sec);
         return;
     case RESTORE_SRC_TMP:
-        s_spectrum = *data;
+        if (data != &s_spectrum) s_spectrum = *data;
         ESP_LOGW(TAG, "Restored autosave from tmp (power loss mid-write): %" PRIu32 " counts, %" PRIu32 "s",
                  s_spectrum.total_counts, s_spectrum.total_time_sec);
         return;
     case RESTORE_SRC_BACKUP:
-        s_spectrum = *data;
+        if (data != &s_spectrum) s_spectrum = *data;
         return;
     default:
         memset(&s_spectrum, 0, sizeof(s_spectrum));
@@ -2068,18 +2252,15 @@ static void restore_apply(restore_source_t src, spectrum_data_t *data)
     }
 }
 
-// Хвост restore_resolve(): main/tmp уже проверены — если оба негодны, ровно
-// ОДИН обход BACKUP_DIR (P3) и попытка прочитать самый новый годный снимок.
+// One directory pass for normal retention. Scan older batches on overflow.
 static restore_source_t restore_resolve_backup(spectrum_data_t *buf, bool main_valid, bool tmp_valid)
 {
     backup_id_t have[BACKUP_KEEP_MAX * 2];
     int n = 0;
     if (!main_valid && !tmp_valid) {
         n = backup_scan(have, (int)(sizeof(have) / sizeof(have[0])));
-        if (n > (int)(sizeof(have) / sizeof(have[0])))
-            n = (int)(sizeof(have) / sizeof(have[0]));
     }
-    restore_source_t src = restore_pick_source(main_valid, tmp_valid, n > 0);
+    restore_source_t src = (restore_source_t)wf_restore_pick(main_valid, tmp_valid, n > 0);
     if (src == RESTORE_SRC_BACKUP && !restore_from_latest_backup_scanned(have, n, buf)) {
         ESP_LOGE(TAG, "Autosave restore: main+tmp invalid, backup listed but unreadable");
         src = RESTORE_SRC_NONE;
@@ -2087,155 +2268,93 @@ static restore_source_t restore_resolve_backup(spectrum_data_t *buf, bool main_v
     return src;
 }
 
-// Заполняет *buf данными выбранного источника (или не трогает его для NONE) и
-// возвращает какой источник выбран; P3: один обход BACKUP_DIR (не два, как в
-// f091b01: там max_session() и restore_from_latest_backup() сканировали дважды).
+// On success buf contains a complete snapshot from the selected source.
 static restore_source_t restore_resolve(spectrum_data_t *buf)
 {
     bool main_valid = load_valid_snapshot(AUTOSAVE_FILE, buf);
     bool tmp_valid = !main_valid && load_valid_snapshot(AUTOSAVE_TMP_FILE, buf);
+    if (!s_epoch_ready) return RESTORE_SRC_NONE;
     return restore_resolve_backup(buf, main_valid, tmp_valid);
 }
 
+// At boot derive the unsaturated previous device count from the channels.
+// Legacy snapshots lack the exact device total. A saturated channel
+// or inconsistent base makes the previous sum unknown. Zero disables
+// total-based inference. Check individual lower bounds on the first commit.
+static void restore_device_total(void)
+{
+    s_prev_dev_total = 0;
+    s_prev_dev_exact = false;
+    if (!s_spectrum.valid || !s_base_bins) return;
+    s_prev_dev_total = wf_legacy_total(s_base_bins, s_spectrum.bins);
+}
+
+static void spectrum_base_apply_loaded(const spectrum_data_t *buf);
 void spectrum_restore_autosave(void)
 {
-    // P0 (независимое ревью f091b01): раньше 3×spectrum_data_t (~32.8 КБ
-    // каждый, bins[8192]) лежали на стеке app_main разом — ~98 КБ против
-    // CONFIG_ESP_MAIN_TASK_STACK_SIZE=3584. Теперь один буфер в куче,
-    // источники проверяются последовательно, друг друга не переживая.
-    // Метка — до malloc: её снятие (reset_mark_clear_if_current) смотрит на
-    // s_mark_present, а main.c по ней шлёт прибору -rst (spectrum_reset_mark_undelivered).
-    struct stat mark_st;
-    unlink(RESET_MARK_TMP);          // F-03: сирота от обрыва питания до rename
-    s_mark_present = (stat(RESET_MARK_FILE, &mark_st) == 0);
-    s_mark_state = MARK_DELIVERED;   // пустая/нечитаемая метка — не стирать набор прибора
-    if (s_mark_present) {
-        FILE *mf = fopen(RESET_MARK_FILE, "rb");
-        if (mf) {
-            if (fgetc(mf) == MARK_PENDING) s_mark_state = MARK_PENDING;
-            fclose(mf);
-        }
+    // Called once by app_main before USB, HTTP or other spectrum readers.
+    // Reuse the live buffer: failed candidates are overwritten or cleared.
+    // Single-threaded boot. Neither legacy nor malformed markers authorize
+    // loading untagged data. Preserve files on I/O errors.
+    s_restore_status = "none";
+    s_backup_io_skipped = false;
+    s_epoch = 0;
+    s_mark_state = MARK_DELIVERED;
+    marker_result_t mark = marker_read(&s_mark_state, &s_epoch);
+    s_mark_present = mark == MARK_VALID || mark == MARK_LEGACY;
+    s_epoch_ready = mark == MARK_VALID || mark == MARK_ABSENT;
+    s_epoch_retry = false;
+    if (mark == MARK_LEGACY) {
+        next_epoch(s_mark_state);
+        ensure_epoch();
+        s_mark_present = true;
     }
-    spectrum_data_t *buf = malloc(sizeof(*buf));
-    if (!buf) {
-        ESP_LOGE(TAG, "Autosave restore: malloc(%u) failed, starting empty",
-                 (unsigned)sizeof(*buf));
-        SPEC_LOCK();
-        memset(&s_spectrum, 0, sizeof(s_spectrum));
-        SPEC_UNLOCK();
-        return;
+    if (!s_epoch_ready)
+        ESP_LOGE(TAG, "Reset marker unavailable: automatic recovery disabled");
+    spectrum_data_t *buf = &s_spectrum;
+    if (!s_boot_base) s_boot_base = malloc(sizeof(*s_boot_base));
+    if (s_boot_base && !s_hist_staging) s_hist_staging = s_boot_base->bins;
+    s_restored_pair = false;
+    if (!s_boot_base || !s_base_bins) {
+        ESP_LOGE(TAG, "Insufficient memory for recovery; automatic storage disabled");
+        s_epoch_ready = s_epoch_retry = false;
     }
-    // Метка: Reset был, а спектр после него ещё не сохранён — всё на flash
-    // (current.bin/.tmp, автоснимки bk_*) старше сброса. Метку не снимаем: её
-    // снимет первый автосейв после сброса (повторная перезагрузка — тот же исход).
-    // stat(), не access(): esp_littlefs не реализует access_p — access() там
-    // всегда -1 (живой тест dev4 29.09: метка на flash была, restore её не увидел).
-    restore_source_t src;
-    if (s_mark_present) {
-        ESP_LOGW(TAG, "Restore skipped: reset.mark present (Reset before reboot, nothing saved after it)");
-        unlink(AUTOSAVE_TMP_FILE);
-        unlink(AUTOSAVE_FILE);
-        src = RESTORE_SRC_NONE;
-    } else {
-        src = restore_resolve(buf);
-    }
-
+    if (!s_epoch_ready) s_restore_status = "unavailable";
+    restore_source_t src = s_epoch_ready ? restore_resolve(buf) : RESTORE_SRC_NONE;
+    if (src != RESTORE_SRC_NONE) s_restore_status = s_restored_pair ? "pair" : "legacy";
+    s_tmp_protected = src == RESTORE_SRC_TMP;
+    if (s_tmp_protected && !promote_recovered_tmp()) ESP_LOGW(TAG, "Recovered tmp protected until rename succeeds");
+    if (src != RESTORE_SRC_NONE) reset_mark_clear_if_current(s_reset_gen);
+    if (src != RESTORE_SRC_NONE && s_restored_pair) spectrum_base_apply_loaded(s_boot_base);
     SPEC_LOCK();
     restore_apply(src, buf);
+    bool exact = src != RESTORE_SRC_NONE && s_restored_pair &&
+                 s_boot_base->pulse_width == SNAP_DEV_TOTAL_V1;
+    s_prev_dev_total = s_spectrum.valid && s_base_bins ?
+        wf_prior(s_base_bins, s_spectrum.bins, exact,
+                 exact ? snapshot_device_total(s_boot_base) : 0) : 0;
+    s_prev_dev_exact = exact;
     SPEC_UNLOCK();
-    free(buf);
-}
-
-// AWF-3: сохранить базу атомарно (tmp+rename, тот же atomic_write_snapshot,
-// что автосейв и бэкапы). Вызывать ВНЕ SPEC_LOCK — сам снимает снимок под ним.
-static uint32_t spectrum_base_snapshot(spectrum_data_t *buf)
-{
-    memset(buf, 0, sizeof(*buf));
-    SPEC_LOCK();
-    memcpy(buf->bins, s_base_bins, SPECTRUM_CHANNELS * sizeof(uint32_t));
-    buf->total_time_sec = s_base_time_sec;
-    buf->total_counts = s_base_total_counts;
-    uint32_t gen = s_reset_gen;
-    SPEC_UNLOCK();
-    buf->valid = true;
-    return gen;   // Н-3.4: поколение сброса на момент снимка
-}
-
-// F4 (итоговое ревью 25.09): молча пропускал запись базы, если занят
-// http_io_gate — RAM (B1) и flash (B0) расходились до следующего fold.
-// Теперь: флаг + ESP_LOGW + повтор на ближайшем тике main.c.
-// N3 (ревью-2): main держит gate и пишет B1, CDC после НОВОГО fold видит gate
-// занят и ставит pending=true (B2 не попал в этот заход) — затем main
-// заканчивает и раньше слепо писал pending=!ok=false, СТИРАЯ true от CDC.
-// Фикс: pending СНИМАЕТСЯ сразу при входе в критическую секцию (сразу после
-// захвата gate, ДО самой записи на flash — окно гонки схлопывается с «вся
-// запись» до одной строки под SPEC_LOCK), а НЕ после записи; завершение
-// пишет флаг ТОЛЬКО при неудаче (SET, никогда unconditional CLEAR) — успешная
-// запись никогда не стирает true, выставленный конкурентом. Рейт-лимит 10с
-// на повтор (доп. защёлка поверх main.c 10с-тика).
-static volatile bool s_base_save_pending = false;
-static uint32_t s_base_save_last_attempt_ms = 0;
-#define BASE_SAVE_RETRY_MIN_MS (10u * 1000u)
-
-static void spectrum_base_save(void)
-{
-    if (!s_base_bins) return;
-    spectrum_data_t *buf = malloc(sizeof(*buf));
-    if (!buf) { ESP_LOGE(TAG, "base save: malloc failed"); return; }
-    uint32_t snap_gen = spectrum_base_snapshot(buf);
-    if (!http_io_gate_try_enter()) {
-        SPEC_LOCK(); s_base_save_pending = true; SPEC_UNLOCK();
-        ESP_LOGW(TAG, "base save: http_io_gate busy, deferred (retry on next tick)");
-        free(buf);
-        return;
+    if (src == RESTORE_SRC_NONE || s_restored_pair) {
+        if (s_boot_base && s_boot_base->bins != s_hist_staging) free(s_boot_base);
+        s_boot_base = NULL;
     }
-    // Claim ДО записи (не после) — сужает окно гонки с конкурентным fold+save.
-    SPEC_LOCK(); s_base_save_pending = false; SPEC_UNLOCK();
-    bool ok = atomic_write_snapshot(BASE_TMP_FILE, BASE_FILE, buf);
-    if (!ok) {
-        ESP_LOGE(TAG, "base save: write failed (errno=%d)", errno);
-        SPEC_LOCK(); s_base_save_pending = true; SPEC_UNLOCK();
-    }
-    // Н-3.4 (release-gate 1.2.29): Сброс между снимком и rename — на flash легла
-    // база ДО сброса (его unlink(base.bin) прошёл раньше rename). gen++ в Сбросе
-    // идёт до его unlink, поэтому проверка после rename эту гонку закрывает.
-    SPEC_LOCK(); bool stale = (snap_gen != s_reset_gen); SPEC_UNLOCK();
-    if (ok && stale && unlink(BASE_FILE) == 0)
-        ESP_LOGW(TAG, "base save: Reset during write — pre-reset base.bin removed");
-    http_io_gate_leave();
-    free(buf);
-}
-
-// Вызывать раз в main-тик (main.c) — no-op, если ничего не отложено, либо
-// последняя попытка была < BASE_SAVE_RETRY_MIN_MS назад.
-void spectrum_base_save_retry_tick(void)
-{
-    if (!s_base_save_pending) return;
-    uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
-    if (now_ms - s_base_save_last_attempt_ms < BASE_SAVE_RETRY_MIN_MS) return;
-    s_base_save_last_attempt_ms = now_ms;
-    spectrum_base_save();
 }
 
 static void spectrum_base_apply_loaded(const spectrum_data_t *buf)
 {
     SPEC_LOCK();
-    // F6 (итоговое ревью 25.09): shown (D) уже восстановлен autosave'ом РАНЬШЕ
-    // по порядку (main.c:69-70) — база обязана быть <= shown, иначе на первом
-    // же коммите shown_counts-base_counts уйдёт в отрицательное (uint32 wrap
-    // в spectrum_base_reset_detected_by_counts) и ложно свернёт МЕНЬШИЙ D
-    // поверх настоящего. Такая база сама негодна (прибор сбросился, D
-    // восстановлен меньшим через bk_*.bin, а на flash осталась база от
-    // прошлой, более долгой сессии) — обнуляем её, не жертвуем D.
-    if (buf->total_counts > s_spectrum.total_counts) {
-        ESP_LOGW(TAG, "Restored base (%" PRIu32 ") > shown (%" PRIu32 ") -- "
-                 "base invalid, zeroing", buf->total_counts, s_spectrum.total_counts);
+    if (!wf_restore_base(s_base_bins, s_spectrum.bins, buf->bins,
+                         buf->total_time_sec, s_spectrum.total_time_sec,
+                         buf->total_counts, s_spectrum.total_counts, s_restored_pair)) {
+        s_restore_status = s_restored_pair ? "pair_inconsistent" : "legacy_base_inconsistent";
         SPEC_UNLOCK();
+        ESP_LOGW(TAG, "Base contradicts restored spectrum; device contribution unknown");
         return;
     }
-    memcpy(s_base_bins, buf->bins, SPECTRUM_CHANNELS * sizeof(uint32_t));
     s_base_time_sec = buf->total_time_sec;
     s_base_total_counts = buf->total_counts;
+    if (!s_restored_pair) restore_device_total();
     SPEC_UNLOCK();
     ESP_LOGI(TAG, "Restored base: %" PRIu32 " counts, %" PRIu32 "s",
              s_base_total_counts, s_base_time_sec);
@@ -2246,14 +2365,21 @@ static void spectrum_base_apply_loaded(const spectrum_data_t *buf)
 // негодной базы, тот же принцип, что restore_pick_source в AWF-1).
 void spectrum_restore_base(void)
 {
-    if (!s_base_bins) return;
-    spectrum_data_t *buf = malloc(sizeof(*buf));
-    if (!buf) { ESP_LOGE(TAG, "base restore: malloc failed"); return; }
-    if (load_valid_snapshot(BASE_FILE, buf))
+    // Legacy snapshots only. Reuse boot scratch instead of allocating again.
+    spectrum_data_t *buf = s_boot_base;
+    if (!buf) return;
+    s_boot_base = NULL;
+    bool error = false;
+    bool ok = s_epoch_ready && snapshot_read_checked(BASE_FILE, buf, &s_epoch, &error);
+    if (error) ok = snapshot_read_checked(BASE_FILE, buf, &s_epoch, &error);
+    if (ok && buf->valid)
         spectrum_base_apply_loaded(buf);
-    else
+    else {
+        s_restore_status = error ? "legacy_base_read_error" : "legacy_base_unavailable";
+        if (error) s_epoch_ready = s_epoch_retry = false;
         ESP_LOGW(TAG, "base restore: base.bin missing/invalid — zero base");
-    free(buf);
+    }
+    if (buf->bins != s_hist_staging) free(buf);
 }
 
 // #7: наблюдаемость для /api/status.

@@ -10,3 +10,7 @@ demo/*.gz binary
 # shell scripts run in WSL/Linux CI: with CRLF bash sees a stray CR on every line
 *.sh text eol=lf
 scripts/eth23/*.patch text eol=lf whitespace=-blank-at-eol
+
+rust/**/*.antt text eol=lf
+rust/**/*.rs text eol=lf
+rust/**/*.inc text eol=lf

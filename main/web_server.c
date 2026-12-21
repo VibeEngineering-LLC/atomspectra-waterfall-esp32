@@ -173,7 +173,7 @@ static const char *reset_reason_str(esp_reset_reason_t r)
 }
 
 // AWF-3 (#7): наблюдаемость слияния база+прибор в /api/status.
-static void status_add_base_info(cJSON *root)
+static void status_add_base_info(cJSON *root, const spectrum_status_t *sp)
 {
     // #AUD-DIAG-1 R1/R2: причина сброса, номер загрузки (сессия платы, +1 за загрузку,
     // issue #52), время работы и SHA256 ELF — версия "1.2.29" разные сборки не различает.
@@ -186,19 +186,21 @@ static void status_add_base_info(cJSON *root)
     char elf_sha[17];
     esp_app_get_elf_sha256(elf_sha, sizeof(elf_sha));
     cJSON_AddStringToObject(root, "elf_sha", elf_sha);
-    uint32_t base_time = 0, base_counts = 0, dev_resets = 0;
-    spectrum_get_base_info(&base_time, &base_counts, &dev_resets);
-    cJSON_AddNumberToObject(root, "base_time", base_time);
-    cJSON_AddNumberToObject(root, "base_counts", base_counts);
-    cJSON_AddNumberToObject(root, "dev_resets", dev_resets);
-    // У-2: Reset, которые прибор не выполнил (его набор сохранён по таймауту гейта #58).
-    cJSON_AddNumberToObject(root, "reset_unconfirmed", spectrum_reset_unconfirmed_count());
+    cJSON_AddNumberToObject(root, "base_time", sp->base_time);
+    cJSON_AddNumberToObject(root, "base_counts", sp->base_counts);
+    cJSON_AddNumberToObject(root, "dev_resets", sp->dev_resets);
+    cJSON_AddStringToObject(root, "spectrum_restore", spectrum_restore_status());
+    cJSON_AddStringToObject(root, "reset_delivery", sp->reset_delivery);
+    cJSON_AddBoolToObject(root, "backup_io_skipped", sp->backup_io_skipped);
+    cJSON_AddNumberToObject(root, "reset_unconfirmed", sp->reset_unconfirmed);
 }
 
 static esp_err_t handle_status(httpd_req_t *req)
 {
-    const spectrum_data_t *sp = spectrum_get_current();
-    const device_info_t   *di = spectrum_get_device_info();
+    spectrum_status_t status;
+    spectrum_get_status(&status);
+    const spectrum_status_t *sp = &status;
+    const device_info_t *di = &status.device;
 
     cJSON *root = cJSON_CreateObject();
     if (!root) { httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom"); return ESP_FAIL; }
@@ -222,7 +224,7 @@ static esp_err_t handle_status(httpd_req_t *req)
     // застывало между опросами, пока spectrum.json со STAT рос каждую секунду;
     // наблюдение 25.09: time=3611 неподвижно против растущего spectrum.json).
     cJSON_AddNumberToObject(root, "time", sp->total_time_sec);
-    status_add_base_info(root);
+    status_add_base_info(root, sp);
     // D1: интервалы без завершённого коммита свипа (не hist_drop) и загрузка CPU по ядрам/задачам за окно между вызовами.
     cJSON_AddNumberToObject(root, "sweep_missed", spectrum_sweep_missed());
     cJSON *load = task_load_json();
@@ -363,8 +365,9 @@ static esp_err_t handle_command(httpd_req_t *req)
     // UI posts raw text ("-sta"); keep that contract. #FW-43: use send_text so
     // last_tx_cmd is visible on /api/usb-diag when Start appears to "do nothing".
     int ret = usb_host_send_text_command(body);
-    httpd_resp_sendstr(req, ret == 0 ? "{\"ok\":true}" : "{\"ok\":false}");
-    return ESP_OK;
+    if (ret == RESET_STORAGE_ERROR || ret == RESET_FINALIZE_ERROR)
+        httpd_resp_set_status(req, "500 Internal Server Error");
+    return httpd_resp_sendstr(req, ret == 0 ? "{\"ok\":true}" : "{\"ok\":false}");
 }
 
 // #UI-1: лог текстовых ответов прибора для веб-UI. GET /api/devlog?since=N
@@ -628,17 +631,19 @@ static esp_err_t handle_reset(httpd_req_t *req)
     // времени набор прибора не принят по таймауту гейта #58 и не было нового Сброса.
     (void)spectrogram_flush_tail(1200);   // #RST-TAIL: хвост с последней строки до Сброса — строкой водопада, ДО -rst
     uint32_t cl_seq = cmdlog_glue_record(2, cmd, strlen(cmd), 1);   // t1: src 2 rest_reset
-    int cl_rc = usb_host_cdc_send(pkt.data, pkt.len);
+    int cl_rc = spectrum_reset_send(pkt.data, pkt.len, true, NULL);
     cmdlog_glue_result(cl_seq, cl_rc == 0, cl_rc);
-    bool sent = cl_rc == 0;
-    if (sent) {
-        spectrum_reset();
-    } else {
-        spectrum_reset_undelivered();
-        usb_host_cdc_request_rst();   // Н-4: дослать -rst на ближайшем коннекте
+    if (cl_rc == RESET_UNCERTAIN) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"reset_delivery\":\"uncertain\",\"error\":\"USB delivery unknown; automatic retry disabled\"}");
     }
-    httpd_resp_sendstr(req, sent ? "{\"ok\":true,\"sent\":true}" : "{\"ok\":true,\"sent\":false}");
-    return ESP_OK;
+    if (cl_rc == RESET_STORAGE_ERROR || cl_rc == RESET_FINALIZE_ERROR) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_sendstr(req, cl_rc == RESET_STORAGE_ERROR
+            ? "{\"ok\":false,\"error\":\"reset intent not stored\"}"
+            : "{\"ok\":false,\"error\":\"reset sent, status not stored\"}");
+    }
+    return httpd_resp_sendstr(req, cl_rc == 0 ? "{\"ok\":true,\"sent\":true}" : "{\"ok\":true,\"sent\":false}");
 }
 
 // The generic GitHub feed serves a different board. Reject stale UI clients.
@@ -1982,7 +1987,9 @@ static esp_err_t handle_boot_journal(httpd_req_t *req)
 
 static esp_err_t handle_device(httpd_req_t *req)
 {
-    const device_info_t *di = spectrum_get_device_info();
+    spectrum_status_t status;
+    spectrum_get_status(&status);
+    const device_info_t *di = &status.device;
     // Снимок под локом: serial/calibration пишутся CDC-задачей конкурентно.
     // #PERF-4: только метаданные — bins[] здесь не нужны (используются
     // serial_number/calibration/calib_order/calib_valid). Полный снимок держал
@@ -2076,8 +2083,9 @@ static esp_err_t handle_reboot_device(httpd_req_t *req)
     int ret = usb_host_cdc_send(pkt.data, pkt.len);
     cmdlog_glue_result(cl_seq, ret == 0, ret);
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_sendstr(req, ret == 0 ? "{\"ok\":true}" : "{\"ok\":false}");
-    return ESP_OK;
+    if (ret == RESET_STORAGE_ERROR || ret == RESET_FINALIZE_ERROR)
+        httpd_resp_set_status(req, "500 Internal Server Error");
+    return httpd_resp_sendstr(req, ret == 0 ? "{\"ok\":true}" : "{\"ok\":false}");
 }
 
 static esp_err_t handle_system(httpd_req_t *req)
@@ -2847,7 +2855,9 @@ static esp_err_t handle_healthcheck(httpd_req_t *req)
     bool wifi = wifi_is_connected();
     bool network = wifi || lan_online();
     int64_t uptime_us = esp_timer_get_time();
-    const spectrum_data_t *sp = spectrum_get_current();
+    spectrum_status_t status;
+    spectrum_get_status(&status);
+    const spectrum_status_t *sp = &status;
 
     httpd_resp_set_type(req, "application/json");
     if (usb && network) {

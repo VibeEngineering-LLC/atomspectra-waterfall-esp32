@@ -1,1 +1,1 @@
-1.2.45-ws-s3-eth-sd23.1
+1.2.45-ws-s3-eth-rust-fix3

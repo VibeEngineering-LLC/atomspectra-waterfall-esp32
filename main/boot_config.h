@@ -12,7 +12,7 @@
 #define BOOT_NAME_PREFIX_CAP 24
 
 // issue #52: пределы автоматических резервных снимков спектра.
-#define BOOT_BACKUP_KEEP_MAX   20      // 20 x 33 КБ = 660 КБ на 12,9-МБ разделе
+#define BOOT_BACKUP_KEEP_MAX   20      // 20 × 65 888 байт = 1 317 760 байт без накладных расходов ФС
 #define BOOT_BACKUP_HOURS_MIN  1
 #define BOOT_BACKUP_HOURS_MAX  168     // неделя
 

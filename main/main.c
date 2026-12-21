@@ -120,16 +120,17 @@ void app_main(void)
     spectrum_load_calibration();
     // #FW-3: очистка накопленного спектра при старте — после restore, до того как
     // спектрограмма снимет baseline. -rst прибору пошлётся на первом USB-коннекте.
-    // Н-3.3 (release-gate 1.2.29): метка reset.mark 'P' — Сброс до перезагрузки, а
-    // -rst до прибора не дошёл. Сброс повторяется, как FW-3: гейт #58 взведён,
-    // -rst уйдёт на первом коннекте.
+    // Legacy P and interrupted I cannot establish that OUT was never attempted.
     bool reset_mark = spectrum_reset_mark_undelivered();
-    if (bc.clear_spectrum || reset_mark) {
-        spectrum_reset_undelivered();
-        spectrum_autosave_consume_abort();
-        usb_host_cdc_request_rst();   // FW-3 и метка 'P': -rst на первом коннекте
-        ESP_LOGW(TAG, "%s: accumulated spectrum cleared on boot",
-                 bc.clear_spectrum ? "FW-3" : "reset.mark");
+    if (spectrum_reset_uncertain()) {
+        ESP_LOGW(TAG, "Boot reset inhibited: %s", spectrum_reset_delivery());
+    } else if (bc.clear_spectrum || reset_mark) {
+        if (spectrum_reset_send(NULL, 0, true, NULL) == RESET_STORAGE_ERROR) {
+            ESP_LOGE(TAG, "Boot reset refused: cannot persist reset intent");
+        } else {
+            spectrum_autosave_consume_abort();
+            ESP_LOGW(TAG, "Device reset queued on boot");
+        }
     }
     ss.seen_req = spectrum_session_req();   // очистка при загрузке уже покрыта бампом загрузки
     // #FW-50: PSRAM log ring — after spectrum_init, before spectrogram (reserve before WF).
@@ -234,7 +235,7 @@ void app_main(void)
             wifi_return_tick = 0;
             wifi_manager_try_return_to_sta();
         }
-        spectrum_base_save_retry_tick();   // F4: повтор отложенной base.bin
+
         const spectrum_data_t *sp = spectrum_get_current();
         ESP_LOGI(TAG, "USB:%s WiFi:%s TCP:%s counts:%" PRIu32 " cpu:%u%%",
             usb_host_cdc_is_connected() ? "OK" : "--",
@@ -250,7 +251,7 @@ void app_main(void)
             info_tick = 0;
             usb_host_send_text_command("-inf");
         }
-        if (++autosave_tick >= HIST_DROP_E3_AUTOSAVE_TICKS) {
+        if (++autosave_tick >= HIST_DROP_E3_AUTOSAVE_TICKS || spectrum_checkpoint_pending()) {
             autosave_tick = 0;
             spectrum_autosave_consume_abort();
 #if HIST_DROP_I3_SLICED
@@ -326,16 +327,21 @@ void app_main(void)
                             ESP_LOGW(TAG, "autosave wait_timeout (retry %d)", wait_fail);
                             continue;
                         }
-                        wait_fail = 0;
                         if (!spectrum_autosave_begin()) {
                             /* Could not reopen after yield — try next tick. */
                             spectrum_autosave_note_fail();
                             break;
                         }
                         hist_drop_diag_autosave_begin(false);
-                        spectrum_autosave_pump();
+                        bool progressed = spectrum_autosave_pump();
                         hist_drop_diag_autosave_end();
                         pumps++;
+                        if (progressed) wait_fail = 0;
+                        else if (++wait_fail >= 3) {
+                            spectrum_autosave_yield();
+                            spectrum_autosave_note_fail();
+                            break;
+                        }
                     }
                     if (pumps > 0 && !spectrum_autosave_in_progress())
                         ESP_LOGI(TAG, "LittleFS autosave sliced pumps=%d", pumps);

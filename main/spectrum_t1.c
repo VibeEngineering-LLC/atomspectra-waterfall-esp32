@@ -27,22 +27,18 @@ float spectrum_temp_from_token(const char *p)
 
     char *end = NULL;
     float v = strtof(p, &end);
-    if (end == p)
+    if (end == p || !isfinite(v) || (*end && !isspace((unsigned char)*end)))
         return NAN;
     return v;
 }
 
 int spectrum_temp_json(char *buf, size_t cap, float t)
 {
-    int n;
-
-    if (buf == NULL || cap < 2)
-        return -1;
-    if (isnan(t))
-        n = snprintf(buf, cap, "null");
-    else
-        n = snprintf(buf, cap, "%.1f", (double)t);
-    if (n < 0 || (size_t)n >= cap)
-        return -1;
-    return n;
+    if (buf == NULL || cap < 5) return -1;
+    if (isfinite(t)) {
+        int n = snprintf(buf, cap, "%.1f", (double)t);
+        if (n >= 0 && (size_t)n < cap) return n;
+    }
+    memcpy(buf, "null", 5);
+    return 4;
 }

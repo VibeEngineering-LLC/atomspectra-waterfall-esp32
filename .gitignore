@@ -32,3 +32,6 @@ dist-*/
 
 # but keep the bundled sample for the offline viewer
 !scripts/example-waterfall.n42
+
+/rust/target/
+/rust/proof/runs/

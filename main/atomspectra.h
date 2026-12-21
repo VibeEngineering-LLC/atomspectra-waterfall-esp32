@@ -77,12 +77,24 @@ typedef struct {
     bool     valid;
 } device_info_t;
 
+typedef struct {
+    uint32_t total_counts, total_time_sec, base_time, base_counts, dev_resets, reset_unconfirmed;
+    uint16_t cpu_load;
+    bool valid;
+    device_info_t device;
+    const char *reset_delivery;
+    bool backup_io_skipped;
+} spectrum_status_t;
+void spectrum_get_status(spectrum_status_t *out);
+
+
 typedef void (*usb_raw_rx_cb_t)(const uint8_t *data, size_t len);
 
 void usb_host_cdc_init(void);
 // #FW-51: "live USB path" — handle open AND recent FTDI/RX (not handle alone).
 // Grace window after open before RX is required. Drives UI/HB/status false-green fix.
 bool usb_host_cdc_is_connected(void);
+int usb_host_cdc_send_session(const uint8_t *data, size_t len, uint32_t session);
 int  usb_host_cdc_send(const uint8_t *data, size_t len);
 // Сторож набора: прибором управляет внешний TCP-клиент — намерение шлюза неизвестно.
 void usb_host_cdc_acq_intent_external(void);
@@ -268,10 +280,15 @@ void spectrum_process_tcpot_response(const char *text);
 // ответа после отправки команды (сравнить seq до/после).
 int spectrum_get_info_raw(char *out, size_t outsz, uint32_t *out_seq);
 int spectrum_get_tcpot_raw(char *out, size_t outsz, uint32_t *out_seq);
-void spectrum_reset(void);
-// Н-4: то же, но -rst до прибора ещё не дошёл — метка reset.mark помнит это
-// через перезагрузку (spectrum_reset_mark_undelivered).
-void spectrum_reset_undelivered(void);
+enum { RESET_STORAGE_ERROR = -101, RESET_FINALIZE_ERROR = -102, RESET_SUPERSEDED = -103, RESET_UNCERTAIN = -104 };
+bool usb_host_cdc_reset_begin(void);
+int usb_host_cdc_reset_end(const uint8_t *packet, size_t len);
+const char *spectrum_reset_delivery(void);
+bool spectrum_reset_uncertain(void);
+const char *spectrum_restore_status(void);
+uint32_t spectrum_usb_session(void);
+int spectrum_reset_send_tcp(const uint8_t *packet, size_t len, uint32_t session);
+int spectrum_reset_send(const uint8_t *packet, size_t len, bool defer, const uint32_t *retry_gen);
 const spectrum_data_t *spectrum_get_current(void);
 
 // #PERF-4: снимок метаданных БЕЗ bins[8192]. Для потребителей, которым нужны
@@ -311,8 +328,7 @@ uint32_t spectrum_sweep_missed(void);
 // resync_seq (может быть NULL) — счётчик переноса опоры У-3/Н-8.
 void spectrum_get_totals(uint32_t *counts, uint32_t *time_sec, uint32_t *resync_seq);
 float spectrum_get_t1(void);   // #MX-12: температура T1 прибора, NaN — нет данных
-// Н-3.3: метка reset.mark на flash и -rst до прибора не дошёл (Сброс без прибора
-// до перезагрузки, спектр после него не сохранён). Вызывать после spectrum_restore_autosave().
+// Only a durable Q may be dispatched automatically.
 bool spectrum_reset_mark_undelivered(void);
 // Н-Д1: поколение сброса (для досылки -rst) и «тот же сброс ещё не выполнен».
 uint32_t spectrum_reset_gen(void);
@@ -370,9 +386,9 @@ void spectrum_autosave(void);
 bool spectrum_autosave_begin(void);
 bool spectrum_autosave_in_progress(void);
 /** Write slices until quiet budget exhausted or file complete (rename to current.bin). */
-void spectrum_autosave_pump(void);
+bool spectrum_autosave_pump(void);
 /** Request hard cancel from any task (flag only — does not fclose/free). */
-void spectrum_autosave_abort(void);        // Сброс: прервать запись и удалить current.bin
+void spectrum_autosave_abort(void);        // Сброс прерывает запись. current.bin удаляет reset_impl.
 void spectrum_autosave_abort_keep(void);   // П-6: OTA и др. — прервать, current.bin оставить
 /** Main-task only: fclose/free/unlink tmp + current.bin after abort(). */
 void spectrum_autosave_consume_abort(void);
@@ -387,15 +403,15 @@ uint32_t spectrum_autosave_writes(void);
 uint32_t spectrum_autosave_skips(void);
 /** Seconds since last successful autosave; -1 if never. */
 int  spectrum_autosave_age_sec(void);
+// Boot only, before starting spectrum producers or readers.
 void spectrum_restore_autosave(void);
 // AWF-3: восстановить базу (спектр до последнего сброса прибора) из base.bin.
 // Вызывать после spectrum_restore_autosave() (нужен смонтированный LittleFS).
 void spectrum_restore_base(void);
 // #7: наблюдаемость для /api/status.
 void spectrum_get_base_info(uint32_t *base_time, uint32_t *base_counts, uint32_t *dev_resets);
-// F4 (итоговое ревью 25.09): повтор отложенной записи base.bin (http_io_gate
-// был занят) — вызывать раз в main-тик, no-op если нечего повторять.
-void spectrum_base_save_retry_tick(void);
+// После свёртки требуется совместная запись показаний и базы.
+bool spectrum_checkpoint_pending(void);
 // Гейт 1.2.29: отказы аллокации с загрузки (heap_caps_register_failed_alloc_callback), main.c.
 // cjson_spill — сколько раз узел/буфер cJSON не влез в PSRAM и ушёл во внутреннюю RAM.
 void mem_diag_get(uint32_t *n, uint32_t *last_size, uint32_t *last_caps, uint32_t *cjson_spill);

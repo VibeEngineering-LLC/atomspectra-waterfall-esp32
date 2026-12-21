@@ -32,7 +32,7 @@ typedef struct {
     bool format_if_mount_failed;
 } esp_vfs_littlefs_conf_t;
 
-typedef struct { int dummy; } esp_partition_t;
+typedef struct { size_t size; } esp_partition_t;
 #define ESP_PARTITION_TYPE_DATA   1
 #define ESP_PARTITION_SUBTYPE_ANY 0xff
 
@@ -78,7 +78,7 @@ static esp_err_t esp_littlefs_format(const char *label)
     return ESP_OK;
 }
 
-__attribute__((unused)) static esp_partition_t s_part;
+__attribute__((unused)) static esp_partition_t s_part = {.size=sizeof flash};
 
 __attribute__((unused))
 static const esp_partition_t *esp_partition_find_first(int t, int s, const char *l)
@@ -151,9 +151,9 @@ static void case_b_foreign_data(void)
     setup();
     for (size_t i = 0; i < sizeof flash; i++) flash[i] = (uint8_t)(i * 31);
     esp_err_t r = storage_mount();
-    CHECK(r == ESP_OK);
-    CHECK(n_format == 1);
-    CHECK(s_fs_formatted);
+    CHECK(r != ESP_OK);
+    CHECK(n_format == 0);
+    CHECK(!s_fs_formatted);
 }
 
 static void case_c_healthy(void)

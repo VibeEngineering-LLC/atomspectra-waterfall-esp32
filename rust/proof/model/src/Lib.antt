@@ -1,0 +1,208 @@
+pub data Bit : Type 0 where
+  off on : Bit
+
+pub data Source : Type 0 where
+  absent primary temporary backup : Source
+
+pub data Degree : Type 0 where
+  d0 d1 d2 d3 d4 : Degree
+
+pub data Order : Type 0 where
+  negative high : Order
+  inside : Degree → Order
+
+abbrev pub pick : Bit → Bit → Bit → Source
+pick on t b = primary
+pick off on b = temporary
+pick off off on = backup
+pick off off off = absent
+
+abbrev pub normalize : Order → Order
+normalize negative = inside d0
+normalize (inside d) = inside d
+normalize high = inside d0
+
+abbrev pub valid : Order → Bit → Bit
+valid negative f = off
+valid (inside d) f = f
+valid high f = off
+
+abbrev pub SameSource : Source → Source → Type 0
+SameSource x y = (i : 𝕀) → Source [ i = 0 ↦ x | i = 1 ↦ y ]
+
+abbrev pub SameOrder : Order → Order → Type 0
+SameOrder x y = (i : 𝕀) → Order [ i = 0 ↦ x | i = 1 ↦ y ]
+
+abbrev pub SameBit : Bit → Bit → Type 0
+SameBit x y = (i : 𝕀) → Bit [ i = 0 ↦ x | i = 1 ↦ y ]
+
+pub pick_main : (t b : Bit) → SameSource (pick on t b) primary
+pick_main t b = λ _. primary
+
+pub pick_tmp : (b : Bit) → SameSource (pick off on b) temporary
+pick_tmp b = λ _. temporary
+
+pub pick_backup : SameSource (pick off off on) backup
+pick_backup = λ _. backup
+
+pub pick_none : SameSource (pick off off off) absent
+pick_none = λ _. absent
+
+pub order_negative : SameOrder (normalize negative) (inside d0)
+order_negative = λ _. inside d0
+
+pub order_inside : (d : Degree) → SameOrder (normalize (inside d)) (inside d)
+order_inside d = λ _. inside d
+
+pub order_high : SameOrder (normalize high) (inside d0)
+order_high = λ _. inside d0
+
+pub valid_negative : (f : Bit) → SameBit (valid negative f) off
+valid_negative f = λ _. off
+
+pub valid_inside : (d : Degree) → (f : Bit) → SameBit (valid (inside d) f) f
+valid_inside d f = λ _. f
+
+pub valid_high : (f : Bit) → SameBit (valid high f) off
+valid_high f = λ _. off
+
+pub idempotent : (n : Order) → SameOrder (normalize (normalize n)) (normalize n)
+idempotent negative = λ _. inside d0
+idempotent (inside d) = λ _. inside d
+idempotent high = λ _. inside d0
+
+pub normalized_valid : (n : Order) → (f : Bit) → SameBit (valid (normalize n) f) f
+normalized_valid negative f = λ _. f
+normalized_valid (inside d) f = λ _. f
+normalized_valid high f = λ _. f
+
+pub data Count : Type 0 where
+  zero : Count
+  next : Count → Count
+
+abbrev pub total : Count → Count → Count
+total zero b = b
+total (next a) b = next (total a b)
+
+abbrev pub kept : Count → Count → Count
+kept zero n = zero
+kept (next r) zero = zero
+kept (next r) (next n) = next (kept r n)
+
+abbrev pub excess : Count → Count → Count
+excess zero n = n
+excess (next r) zero = zero
+excess (next r) (next n) = excess r n
+
+abbrev pub Same : Count → Count → Type 0
+Same x y = (i : 𝕀) → Count [ i = 0 ↦ x | i = 1 ↦ y ]
+
+pub conservation : (r n : Count) → Same (total (kept r n) (excess r n)) n
+conservation zero n = λ _. n
+conservation (next r) zero = λ _. zero
+conservation (next r) (next n) = λ i. next (conservation r n i)
+
+abbrev pub choose : Bit → Count → Count → Count
+choose off b s = b
+choose on b s = s
+
+abbrev pub merge : Count → Bit → Count → Count → Count → Count
+merge cap flag b s n = kept cap (total (choose flag b s) n)
+
+pub restore_difference : (b n : Count) → Same (excess b (total b n)) n
+restore_difference zero n = λ _. n
+restore_difference (next b) n = restore_difference b n
+
+pub room : (b r n : Count) → Same (kept (total b r) (total b n)) (total b (kept r n))
+room zero r n = λ _. kept r n
+room (next b) r n = λ i. next (room b r n i)
+
+pub fold_save : (s r b n : Count) → Same (merge (total s r) on b s n) (total s (kept r n))
+fold_save s r b n = room s r n
+
+pub fold_balance : (s r b n : Count) → Same (total (merge (total s r) on b s n) (excess r n)) (total s n)
+fold_balance zero r b n = conservation r n
+fold_balance (next s) r b n = λ i. next (fold_balance s r b n i)
+
+pub restore_replay : (cap b s n : Count) → Same (merge cap off b (merge cap off b s n) n) (merge cap off b s n)
+restore_replay cap b s n = λ _. kept cap (total b n)
+
+pub grow : (r a n : Count) → Same (kept r (total a n)) (total (kept r a) (kept (excess a r) n))
+grow zero zero n = λ _. zero
+grow zero (next a) n = λ _. zero
+grow (next r) zero n = λ _. kept (next r) n
+grow (next r) (next a) n = λ i. next (grow r a n i)
+
+pub advance : (cap b old delta : Count) → Same (merge cap off b (kept cap (total b old)) (total old delta)) (total (kept cap (total b old)) (kept (excess (total b old) cap) delta))
+advance zero zero old delta = grow zero old delta
+advance zero (next b) old delta = λ _. zero
+advance (next cap) zero old delta = grow (next cap) old delta
+advance (next cap) (next b) old delta = λ i. next (advance cap b old delta i)
+
+pub data Rows : Type 0 where
+  empty : Rows
+  row : Count → Count → Rows → Rows
+
+abbrev pub received : Rows → Count
+received empty = zero
+received (row r n tail) = total n (received tail)
+
+abbrev pub accounted : Rows → Count
+accounted empty = zero
+accounted (row r n tail) = total (total (kept r n) (excess r n)) (accounted tail)
+
+pub histogram_balance : (xs : Rows) → Same (accounted xs) (received xs)
+histogram_balance empty = λ _. zero
+histogram_balance (row r n tail) = λ i. total (conservation r n i) (histogram_balance tail i)
+
+abbrev pub restoreBase : Bit → Count → Count → Count
+restoreBase off previous saved = previous
+restoreBase on previous saved = saved
+
+pub reject_unchanged : (previous saved : Count) → Same (restoreBase off previous saved) previous
+reject_unchanged previous saved = λ _. previous
+
+pub accepted_replay : (b s n cap : Count) → Same (merge cap off (restoreBase on s b) s n) (kept cap (total b n))
+accepted_replay b s n cap = λ _. kept cap (total b n)
+
+pub exact_below_limit : (b n r : Count) → Same (merge (total b (total n r)) off b zero n) (total b n)
+exact_below_limit zero zero zero = λ _. zero
+exact_below_limit zero zero (next r) = λ _. zero
+exact_below_limit zero (next n) r = λ i. next (exact_below_limit zero n r i)
+exact_below_limit (next b) n r = λ i. next (exact_below_limit b n r i)
+
+pub exact_recovered : (b n r : Count) → Same (excess b (merge (total b (total n (next r))) off b zero n)) n
+exact_recovered zero zero r = λ _. zero
+exact_recovered zero (next n) r = λ i. next (exact_recovered zero n r i)
+exact_recovered (next b) n r = exact_recovered b n r
+
+pub pair_difference : (b r n : Count) → Same (excess b (kept (total b r) (total b n))) (kept r n)
+pair_difference zero r n = λ _. kept r n
+pair_difference (next b) r n = pair_difference b r n
+
+pub hidden_bound : (r b n : Count) → Same (excess r (kept (total r b) n)) (kept b (excess r n))
+hidden_bound zero b n = λ _. kept b n
+hidden_bound (next r) zero zero = λ _. zero
+hidden_bound (next r) (next b) zero = λ _. zero
+hidden_bound (next r) b (next n) = hidden_bound r b n
+
+pub data Action : Type 0 where
+  useFile skipFile retryRead protectFile : Action
+
+abbrev pub decide : Bit → Bit → Bit → Action
+decide on err tried = useFile
+decide off off tried = skipFile
+decide off on off = retryRead
+decide off on on = protectFile
+
+abbrev pub SameAction : Action → Action → Type 0
+SameAction x y = (i : 𝕀) → Action [ i = 0 ↦ x | i = 1 ↦ y ]
+
+pub read_ok : (err tried : Bit) → SameAction (decide on err tried) useFile
+read_ok err tried = λ _. useFile
+pub skip_invalid : (tried : Bit) → SameAction (decide off off tried) skipFile
+skip_invalid tried = λ _. skipFile
+pub retry_once : SameAction (decide off on off) retryRead
+retry_once = λ _. retryRead
+pub protect_after_retry : SameAction (decide off on on) protectFile
+protect_after_retry = λ _. protectFile

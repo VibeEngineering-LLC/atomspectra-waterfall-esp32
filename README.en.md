@@ -1,5 +1,7 @@
 # AtomSpectra → ESP32-S3 → Web UI
 
+> **Experimental Rust + Verus branch for Waveshare.** Build the Rust archive before ESP-IDF configuration. [Build steps, tests and proof scope](rust/README.md). This revision has not been tested on hardware.
+
 > **Waveshare ESP32-S3-ETH sd23.1** · [Board-specific images and installation (RU)](docs/WAVESHARE-S3-ETH.md). Use the Waveshare images only. The generic guide below covers the base release.
 
 

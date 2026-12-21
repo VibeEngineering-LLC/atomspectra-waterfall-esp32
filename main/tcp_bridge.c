@@ -12,142 +12,200 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
-#include "freertos/stream_buffer.h"
+#include "freertos/message_buffer.h"
 #include <string.h>
 #include <errno.h>
 
 static const char *TAG = "tcp_bridge";
 
-static int s_client_fd = -1;
+static _Atomic int s_client_fd = -1;
+static uint32_t s_client_generation; // FD_LOCK; descriptors may be reused
+static uint32_t s_client_usb; // FD_LOCK; fixed for the TCP connection
+static _Atomic uint32_t s_published_generation;
 static int s_server_fd = -1;
 
-// P2-4: s_client_fd трогают четыре задачи (usb_to_tcp_cb feed / tcp_tx_task
-// send+close / tcp_rx_task recv+close / tcp_server_task accept). Мьютекс
-// закрывает use-after-close; блокирующие recv()/send() делаем вне лока.
+// Only tcp_rx_task releases an accepted fd. No generation change is
+// possible between its recv and the last command dispatched from that recv.
 static SemaphoreHandle_t s_fd_mutex = NULL;
 #define FD_LOCK()   do { if (s_fd_mutex) xSemaphoreTake(s_fd_mutex, portMAX_DELAY); } while (0)
 #define FD_UNLOCK() do { if (s_fd_mutex) xSemaphoreGive(s_fd_mutex); } while (0)
 
-// #TCP-1: декаплинг USB-RX ↔ TCP-TX через PSRAM-кольцо (StreamBuffer).
-// Корень бага: раньше usb_to_tcp_cb звал send(fd,…,MSG_DONTWAIT) прямо из
-// CDC-задачи и игнорировал возврат — при переполнении крошечного LWIP-буфера
-// (CONFIG_LWIP_TCP_SND_BUF_DEFAULT) байты молча терялись посреди потока →
-// рассинхрон sh_proto-фрейминга у клиента («битые пакеты», ~41% на 61 с).
-// Наивный блокирующий send() из CDC-задачи нельзя: она же читает USB →
-// застрянет USB → потеря уедет в device lostImp. Поэтому producer
-// (usb_to_tcp_cb) НИКОГДА не блокирует — только кладёт в кольцо; consumer
-// (tcp_tx_task) блокирующе шлёт в сокет с SO_SNDTIMEO + partial-loop.
-#define TX_RING_BYTES   (256 * 1024)   // ~4.4 с потока @ 58 КБ/с — буфер на WiFi-джиттер
-#define TX_RING_TRIGGER 1              // будить consumer как только есть ≥1 байт
-#define TX_CHUNK_BYTES  4096           // сколько тянем из кольца за раз
-#define TX_SNDTIMEO_MS  1000           // потолок блокировки send() на застрявшем клиенте
+#define TX_RING_BYTES   (256 * 1024)
+#define TX_CHUNK_BYTES  2048  // usb_rx_worker chunk size
+#define TX_SNDTIMEO_MS  1000
 
-static StreamBufferHandle_t s_tx_ring = NULL;
-static StaticStreamBuffer_t s_tx_ring_struct;   // во внутренней RAM (маленькая)
-static uint8_t *s_tx_ring_storage = NULL;       // в PSRAM
-// Н-5.1: момент последнего обмена с клиентом (send/recv), мс; uint32 — атомарное чтение.
-static volatile uint32_t s_client_io_ms = 0;
+typedef struct {
+    uint32_t generation, session;
+    uint8_t data[TX_CHUNK_BYTES];
+} tcp_block_t;
+
+static MessageBufferHandle_t s_tx_ring;
+static StaticMessageBuffer_t s_tx_ring_struct;
+static uint8_t *s_tx_ring_storage;
+static tcp_block_t *s_producer, *s_consumer;
+static _Atomic uint32_t s_client_io_ms, s_bridge_dropped;
 static inline uint32_t now_ms32(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
-static volatile uint32_t s_bridge_dropped = 0;  // байт потеряно (overflow кольца + send-timeout)
 
-// producer: вызывается из CDC-задачи на каждый де-FTDI'нутый кусок. Не блокирует.
+// The USB worker is the sole producer. Never touch sockets or wait for a
+// network lock here. A concurrent close invalidates this generation's blocks.
 static void usb_to_tcp_cb(const uint8_t *data, size_t len)
 {
-    FD_LOCK();
-    int fd = s_client_fd;
-    FD_UNLOCK();
-    if (fd < 0) return;                  // нет клиента — не копим зря
-
-    if (s_tx_ring) {
-        size_t put = xStreamBufferSend(s_tx_ring, data, len, 0);   // 0 = без блокировки
-        if (put < len) s_bridge_dropped += (uint32_t)(len - put);  // кольцо переполнено
-    } else {
-        // фоллбэк, если PSRAM-кольцо не выделилось: деградированный прямой режим
-        ssize_t sn = send(fd, data, len, MSG_DONTWAIT);   // C-34: хвост не терять молча
-        if (sn < (ssize_t)len) s_bridge_dropped += (uint32_t)(len - (sn > 0 ? (size_t)sn : 0));
+    uint32_t generation = s_published_generation;
+    if (!generation) return;
+    s_producer->generation = generation;
+    s_producer->session = spectrum_usb_session();
+    while (len) {
+        size_t n = len > TX_CHUNK_BYTES ? TX_CHUNK_BYTES : len;
+        memcpy(s_producer->data, data, n);
+        size_t size = offsetof(tcp_block_t, data) + n;
+        if (xMessageBufferSend(s_tx_ring, s_producer, size, 0) != size)
+            s_bridge_dropped += (uint32_t)n;
+        data += n;
+        len -= n;
     }
 }
 
-// consumer: единственный, кто шлёт в TCP. Блокирующий send с таймаутом и partial-loop.
-static void tcp_tx_task(void *arg)
+// Ordinary task mutex only. A socket is never closed or reassigned during
+// send. shutdown wakes the owner blocked in recv without releasing the fd.
+static void tcp_send_block(const tcp_block_t *block, size_t n)
 {
-    uint8_t *buf = heap_caps_malloc(TX_CHUNK_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!buf) buf = malloc(TX_CHUNK_BYTES);
-    if (!buf) {
-        ESP_LOGE(TAG, "tx_task buffer alloc failed");
-        vTaskDelete(NULL);
-        return;
-    }
-
-    while (1) {
-        if (!s_tx_ring) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
-
-        size_t n = xStreamBufferReceive(s_tx_ring, buf, TX_CHUNK_BYTES, pdMS_TO_TICKS(200));
-        if (n == 0) continue;            // таймаут, данных нет
-
+    size_t off = 0;
+    uint32_t start = now_ms32();
+    while (off < n) {
         FD_LOCK();
         int fd = s_client_fd;
-        FD_UNLOCK();
-        if (fd < 0) continue;            // клиент ушёл — слитые байты выбрасываем
-
-        size_t off = 0;
-        while (off < n) {
-            int w = send(fd, buf + off, n - off, 0);   // блокирующий (с SO_SNDTIMEO)
-            if (w > 0) { off += (size_t)w; s_client_io_ms = now_ms32(); continue; }
-            if (w < 0 && errno == EINTR) continue;
-            if (w < 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) {
-                // send-timeout: клиент тормозит дольше TX_SNDTIMEO_MS. Бросаем
-                // остаток куска (last-resort), считаем, не вешаем USB.
-                s_bridge_dropped += (uint32_t)(n - off);
-                break;
-            }
-            // реальная ошибка сокета → закрываем клиента
-            ESP_LOGI(TAG, "tx send error, closing client (errno=%d)", errno);
-            FD_LOCK();
-            if (s_client_fd == fd) { close(fd); s_client_fd = -1; }
+        if (fd < 0 || block->generation != s_client_generation ||
+            block->generation != s_published_generation) {
             FD_UNLOCK();
-            break;
+            return;
         }
+        if (block->session != s_client_usb || block->session != spectrum_usb_session()) {
+            s_published_generation = 0;
+            shutdown(fd, SHUT_RDWR);
+            FD_UNLOCK();
+            return;
+        }
+        int w = send(fd, block->data + off, n - off, MSG_DONTWAIT);
+        int error = errno;
+        if (w > 0) {
+            off += (size_t)w;
+            s_client_io_ms = now_ms32();
+            FD_UNLOCK();
+            continue;
+        }
+        if (w < 0 && (error == EINTR || error == EWOULDBLOCK || error == EAGAIN)) {
+            FD_UNLOCK();
+            if (now_ms32() - start >= TX_SNDTIMEO_MS) {
+                s_bridge_dropped += (uint32_t)(n - off);
+                return;
+            }
+            vTaskDelay(1);
+            continue;
+        }
+        s_published_generation = 0;
+        shutdown(fd, SHUT_RDWR);
+        FD_UNLOCK();
+        return;
     }
 }
 
-// P1-a: PC-клиент (BecqMoni/AtomSpectra) шлёт байты СЫРЫМ проходом (см. #TCP-1
-// выше) прямо usb_host_cdc_send() — мимо usb_host_send_text_command(), поэтому
-// его «-rst» не чистит базу, если не декодировать CMD_TEXT здесь тоже. Свой
-// декодер, отдельный от s_rx_packet в usb_host_cdc.c (тот — для device→gateway).
-static uint8_t s_pc_cmd_buf[512];
-static shproto_struct s_pc_cmd_decoder;
-static bool s_pc_cmd_decoder_init;
-enum { PC_SEQ_MAX = 8 };   // 1.2.39-t1: сколько кадров одного recv-куска получают результат в cmdlog
-static uint32_t s_pc_seq[PC_SEQ_MAX];
-static int s_pc_seq_n;
-// Скормить сырые байты клиента декодеру; true — в куске был полный CMD_TEXT с «-rst».
-// F-05: сам Сброс платы — у вызывающего и только после доставки прибору (rc==0),
-// как send_text_command_raw (usb_host_cdc.c) и кнопка UI «Сброс».
-static bool tcp_scan_for_reset_cmd(const uint8_t *data, size_t n)
+static void tcp_tx_task(void *arg)
 {
-    bool saw_rst = false;
-    s_pc_seq_n = 0;
-    if (!s_pc_cmd_decoder_init) {
-        shproto_init(&s_pc_cmd_decoder, s_pc_cmd_buf, sizeof(s_pc_cmd_buf));
-        s_pc_cmd_decoder_init = true;
+    while (1) {
+        size_t bytes = xMessageBufferReceive(s_tx_ring, s_consumer, sizeof(*s_consumer),
+                                             pdMS_TO_TICKS(200));
+        if (bytes > offsetof(tcp_block_t, data))
+            tcp_send_block(s_consumer, bytes - offsetof(tcp_block_t, data));
     }
-    for (size_t i = 0; i < n; i++) {
-        shproto_byte_received(&s_pc_cmd_decoder, data[i]);
-        if (s_pc_cmd_decoder.ready) {
-            s_pc_cmd_decoder.ready = false;
-            if (s_pc_cmd_decoder.cmd == CMD_TEXT && s_pc_cmd_decoder.len > 0) {
-                size_t fl = s_pc_cmd_decoder.len;
-                bool nul = s_pc_cmd_decoder.data[fl - 1] == '\0';
-                if (s_pc_seq_n < PC_SEQ_MAX)   // t1: журнал команд, src 3; результат — в tcp_rx_task после send
-                    s_pc_seq[s_pc_seq_n++] = cmdlog_glue_record(3, (const char *)s_pc_cmd_decoder.data, nul ? fl - 1 : fl, nul);
-                if (tcp_text_frame_is_reset(s_pc_cmd_decoder.data, fl, s_pc_cmd_decoder.buf_size)) saw_rst = true;
+}
+
+// Retain the exact wire bytes, including the optional FF preamble.
+// 4096 decoded bytes include command and both CRC bytes. Worst case
+// every byte is escaped. The CDC driver chunks a single OUT under its mutex.
+enum { PC_DECODED_MAX = 4096, PC_WIRE_MAX = 2 * PC_DECODED_MAX + 3 };
+typedef struct {
+    uint8_t decoded[PC_DECODED_MAX];
+    uint8_t wire[PC_WIRE_MAX];
+    shproto_struct decoder;
+    size_t used;
+    uint32_t session;
+    bool passthrough;
+} pc_command_t;
+static pc_command_t *s_pc; // sole owner tcp_rx_task
+
+static void tcp_command_reset(void)
+{
+    s_pc->used = 0;
+    s_pc->passthrough = false;
+    shproto_init(&s_pc->decoder, s_pc->decoded, sizeof(s_pc->decoded));
+}
+
+static int tcp_send_text_frame(void)
+{
+    shproto_struct *p = &s_pc->decoder;
+    if (!p->ready || !p->len || p->cmd != CMD_TEXT)
+        return usb_host_cdc_send_session(s_pc->wire, s_pc->used, s_pc->session);
+    bool nul = p->data[p->len - 1] == 0;
+    uint32_t seq = cmdlog_glue_record(3, (const char *)p->data, p->len - (nul ? 1 : 0), nul);
+    bool reset = tcp_text_frame_is_reset(p->data, p->len, p->buf_size);
+    if (reset) (void)spectrogram_flush_tail(1200);
+    int rc = reset ? spectrum_reset_send_tcp(s_pc->wire, s_pc->used, s_pc->session)
+                   : usb_host_cdc_send_session(s_pc->wire, s_pc->used, s_pc->session);
+    cmdlog_glue_result(seq, rc == 0, rc);
+    return rc;
+}
+
+static int tcp_forward_commands(const uint8_t *data, size_t n)
+{
+    if (s_pc->session != spectrum_usb_session()) return -1;
+    shproto_struct *p = &s_pc->decoder;
+    for (size_t i = 0; i < n;) {
+        uint8_t b = data[i];
+        if (b == SHPROTO_START) {
+            // A new START cancels an unfinished frame, as in shproto.c.
+            if (p->started) tcp_command_reset();
+            s_pc->passthrough = false;
+        } else if (!p->started) {
+            if (s_pc->used) { // previous FF wasn't a preamble
+                int rc = usb_host_cdc_send_session(s_pc->wire, s_pc->used, s_pc->session);
+                if (rc) return rc;
+                s_pc->used = 0;
             }
-        } else if (s_pc_cmd_decoder.dropped) {
-            s_pc_cmd_decoder.dropped = false;
+            if (!s_pc->passthrough && b == 0xff) {
+                s_pc->wire[s_pc->used++] = b;
+                ++i;
+                continue;
+            }
+            size_t first = i++;
+            if (b == SHPROTO_FINISH) s_pc->passthrough = false;
+            while (i < n && data[i] != SHPROTO_START &&
+                   (s_pc->passthrough || data[i] != 0xff)) {
+                if (data[i++] == SHPROTO_FINISH) s_pc->passthrough = false;
+            }
+            int rc = usb_host_cdc_send_session(data + first, i - first, s_pc->session);
+            if (rc) return rc;
+            continue;
+        }
+        // The shared decoder silently truncates overlong frames. Reject
+        // before a truncated prefix can validate as a command.
+        if (s_pc->used == PC_WIRE_MAX ||
+            (p->len == PC_DECODED_MAX && b != SHPROTO_FINISH)) return -1;
+        s_pc->wire[s_pc->used++] = b;
+        ++i;
+        shproto_byte_received(p, b);
+        if (!p->started) {
+            int rc = tcp_send_text_frame();
+            tcp_command_reset();
+            if (rc) return rc;
+        } else if (p->len && p->data[0] != CMD_TEXT) {
+            // No text command: stream the remaining bytes without a size cap.
+            int rc = usb_host_cdc_send_session(s_pc->wire, s_pc->used, s_pc->session);
+            tcp_command_reset();
+            if (rc) return rc;
+            s_pc->passthrough = true;
         }
     }
-    return saw_rst;
+    return 0;
 }
 
 static void tcp_rx_task(void *arg)
@@ -161,20 +219,42 @@ static void tcp_rx_task(void *arg)
         if (!buf) buf = malloc(RX_BUF);
         if (!buf) { ESP_LOGE(TAG, "rx buffer alloc failed, retry in 1 s"); vTaskDelay(pdMS_TO_TICKS(1000)); }
     }
+    while (!s_pc) {
+        s_pc = heap_caps_malloc(sizeof(*s_pc), MALLOC_CAP_SPIRAM);
+        if (!s_pc) s_pc = malloc(sizeof(*s_pc));
+        if (!s_pc) vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    tcp_command_reset();
+    uint32_t previous = 0;
     while (1) {
         FD_LOCK();
         int fd = s_client_fd;
+        uint32_t generation = s_client_generation;
+        uint32_t session = s_client_usb;
         FD_UNLOCK();
+        if (generation != previous) {
+            tcp_command_reset();
+            s_pc->session = session;
+            previous = generation;
+        }
         if (fd < 0) {
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
 
         int n = recv(fd, buf, RX_BUF, 0);   // блокирующий recv — вне лока
-        if (n <= 0) {
+        FD_LOCK();
+        bool same_client = fd == s_client_fd && generation == s_client_generation;
+        FD_UNLOCK();
+        if (!same_client) continue;
+        if (n <= 0 || generation != s_published_generation) {
             ESP_LOGI(TAG, "Client disconnected");
             FD_LOCK();
-            if (s_client_fd == fd) { close(fd); s_client_fd = -1; }
+            if (s_client_fd == fd && generation == s_client_generation) {
+                s_published_generation = 0;
+                close(fd);
+                s_client_fd = -1;
+            }
             FD_UNLOCK();
             continue;
         }
@@ -182,17 +262,16 @@ static void tcp_rx_task(void *arg)
         // Прибором управляет внешнее приложение: шлюз не знает, запущен ли набор,
         // и сторож набора не должен перебивать его «Стоп» своим -sta.
         usb_host_cdc_acq_intent_external();
-        bool saw_rst = tcp_scan_for_reset_cmd(buf, n);
-        if (saw_rst) (void)spectrogram_flush_tail(1200);   // #RST-TAIL: хвост строкой водопада, ДО передачи -rst прибору
-        int rc = usb_host_cdc_send(buf, n);
-        for (int k = 0; k < s_pc_seq_n; k++) cmdlog_glue_result(s_pc_seq[k], rc == 0, rc);   // t1
-        if (saw_rst) {
-            if (rc == 0) {
-                ESP_LOGW(TAG, "TCP client sent -rst -- clearing base");
-                spectrum_reset();
-            } else {
-                ESP_LOGW(TAG, "TCP client -rst not delivered to device (rc=%d) -- board base kept", rc);
+        int rc = tcp_forward_commands(buf, (size_t)n);
+        if (rc) {
+            ESP_LOGE(TAG, "TCP command forwarding failed (rc=%d), closing stream", rc);
+            FD_LOCK();
+            if (s_client_fd == fd && generation == s_client_generation) {
+                s_published_generation = 0;
+                close(fd);
+                s_client_fd = -1;
             }
+            FD_UNLOCK();
         }
     }
 }
@@ -267,14 +346,13 @@ static void tcp_server_task(void *arg)
             ESP_LOGW(TAG, "TCP keepalive setup failed: errno=%d", errno);
         s_client_io_ms = now_ms32();
 
-        // Сбрасываем кольцо от хвоста прошлой сессии ДО публикации fd: producer
-        // ещё гейтится s_client_fd<0 и не пишет, так что reset без гонки. Если
-        // tx_task сейчас заблокирован в receive (reset вернёт fail) — кольцо и
-        // так пусто, новому клиенту хвост не уедет.
-        if (s_tx_ring) xStreamBufferReset(s_tx_ring);
-
+        // The producer and consumer may still own blocks from the previous
+        // generation. Do not reset their queue from the listener.
         FD_LOCK();
+        if (++s_client_generation == 0) ++s_client_generation;
+        s_client_usb = spectrum_usb_session();
         s_client_fd = fd;
+        s_published_generation = s_client_generation;
         FD_UNLOCK();
         ESP_LOGI(TAG, "Client connected from %s", inet_ntoa(client_addr.sin_addr));
     }
@@ -284,17 +362,26 @@ void tcp_bridge_init(void)
 {
     s_fd_mutex = xSemaphoreCreateMutex();
 
-    // PSRAM-кольцо + статическая управляющая структура (см. #TCP-1 выше).
-    s_tx_ring_storage = heap_caps_malloc(TX_RING_BYTES + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (s_tx_ring_storage) {
-        s_tx_ring = xStreamBufferCreateStatic(TX_RING_BYTES, TX_RING_TRIGGER,
-                                              s_tx_ring_storage, &s_tx_ring_struct);
+    // Reserve both endpoints before exposing the callback. A smaller
+    // queue is preferable to sending directly from the USB worker.
+    size_t capacity = TX_RING_BYTES;
+    s_tx_ring_storage = heap_caps_malloc(capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_tx_ring_storage) {
+        capacity = 4 * sizeof(tcp_block_t);
+        s_tx_ring_storage = malloc(capacity);
     }
-    if (!s_tx_ring) {
-        ESP_LOGE(TAG, "TX ring alloc failed — fallback to direct non-blocking send");
-    } else {
-        ESP_LOGI(TAG, "TX ring %d KB in PSRAM", TX_RING_BYTES / 1024);
+    s_producer = malloc(sizeof(*s_producer));
+    s_consumer = malloc(sizeof(*s_consumer));
+    if (s_tx_ring_storage)
+        s_tx_ring = xMessageBufferCreateStatic(capacity, s_tx_ring_storage, &s_tx_ring_struct);
+    if (!s_fd_mutex || !s_tx_ring || !s_producer || !s_consumer) {
+        ESP_LOGE(TAG, "TCP bridge unavailable: queue allocation failed");
+        free(s_tx_ring_storage);
+        free(s_producer);
+        free(s_consumer);
+        return;
     }
+    ESP_LOGI(TAG, "TX queue %u bytes", (unsigned)capacity);
 
     usb_host_cdc_set_raw_rx_cb(usb_to_tcp_cb);
     // #TCP-2: пинимся на core 1. USB-задачи запинены на core 0 (usb_host_cdc.c:

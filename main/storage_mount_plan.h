@@ -6,11 +6,10 @@
 #include <string.h>
 
 #define STORAGE_SB_BLOCK    4096u
-#define STORAGE_SB_BLOCKS   2u
 #define STORAGE_MOUNT_RETRIES 2
 
 typedef enum {
-    STORAGE_SIG_ABSENT,
+    STORAGE_SIG_ABSENT, // fully read, nonempty partition, every byte 0xff
     STORAGE_SIG_PRESENT,
     STORAGE_SIG_UNKNOWN
 } storage_sig_t;
@@ -29,17 +28,12 @@ typedef struct {
     void          (*pause)(void *ctx);
 } storage_mount_ops_t;
 
-/* Returns true if the 8-byte pattern "littlefs" appears anywhere in buf. */
-static inline bool storage_block_has_sig(const uint8_t *buf, size_t len)
+static inline bool storage_block_erased(const uint8_t *buf, size_t len)
 {
-    static const uint8_t sig[] = "littlefs";
-    if (len < 8)
-        return false;
-    for (size_t i = 0; i + 8 <= len; i++) {
-        if (memcmp(buf + i, sig, 8) == 0)
-            return true;
-    }
-    return false;
+    if (!buf || !len) return false;
+    for (size_t i = 0; i < len; ++i)
+        if (buf[i] != 0xff) return false;
+    return true;
 }
 
 /* Human-readable name for a storage state. */
@@ -68,11 +62,11 @@ static inline storage_state_t storage_mount_run(const storage_mount_ops_t *o,
     if (*err == 0)
         return STORAGE_OK;
 
-    /* 2. Probe superblock signature. */
+    /* 2. Verify every byte of the partition. */
     storage_sig_t sig = o->signature(ctx);
 
     if (sig == STORAGE_SIG_ABSENT) {
-        /* Never-formatted partition: safe to format. */
+        /* Only a verified erased partition may be formatted. */
         *err = o->format(ctx);
         if (*err != 0)
             return STORAGE_FORMAT_FAILED;
@@ -81,7 +75,7 @@ static inline storage_state_t storage_mount_run(const storage_mount_ops_t *o,
         return (*err == 0) ? STORAGE_FORMATTED : STORAGE_MOUNT_FAILED;
     }
 
-    /* 3. Signature present or unknown: retry mount, never format. */
+    /* 3. Partition nonblank or unreadable: retry mount, never format. */
     for (int i = 0; i < STORAGE_MOUNT_RETRIES; i++) {
         o->pause(ctx);
         *err = o->mount(ctx);

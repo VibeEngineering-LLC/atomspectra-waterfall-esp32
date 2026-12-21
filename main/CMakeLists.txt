@@ -34,3 +34,13 @@ if(DEFINED WF_SEG_MAX_BYTES)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE WF_SEG_MAX_BYTES=${WF_SEG_MAX_BYTES})
 endif()
 
+
+# Build this archive before the first IDF reconfigure, including dependency setup.
+set(WF_RUST_ARCHIVE "${PROJECT_DIR}/rust/target/xtensa-esp32s3-espidf/release/libwf_restore.a")
+if(NOT EXISTS "${WF_RUST_ARCHIVE}")
+    message(FATAL_ERROR
+        "Missing Rust archive: ${WF_RUST_ARCHIVE}. From the repository root run: "
+        "cargo +esp build --manifest-path rust/Cargo.toml --locked --release "
+        "--target xtensa-esp32s3-espidf -Zbuild-std=core --target-dir rust/target")
+endif()
+target_link_libraries(${COMPONENT_LIB} PUBLIC "${WF_RUST_ARCHIVE}")

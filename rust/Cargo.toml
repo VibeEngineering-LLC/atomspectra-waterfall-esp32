@@ -1,0 +1,18 @@
+[package]
+name = "wf-restore"
+version = "0.1.0"
+edition = "2021"
+[lib]
+crate-type = ["rlib", "staticlib"]
+[profile.release]
+panic = "abort"
+
+[profile.dev]
+panic = "abort"
+
+[[test]]
+name = "spectrum"
+path = "verification/tests.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
