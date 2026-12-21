@@ -26,7 +26,11 @@
 #include <time.h>
 #include <ctype.h>
 #include <fcntl.h>
+#include <stdlib.h>
+#include "freertos/task.h"
 #include "esp_system.h"
+#include "esp_netif.h"
+#include "lwip/sockets.h"
 
 extern bool web_csrf_check(httpd_req_t *);
 #define ROOT "/sd"
@@ -34,7 +38,56 @@ extern bool web_csrf_check(httpd_req_t *);
 #define PAGE 24
 #define BLOCK 8192
 static sdmmc_card_t *card;
-static QueueHandle_t requests;
+// At most four HTTP jobs (previously one executing and three waiting).
+// A stream owns at most two queued/in-flight blocks. Its replies and ACKs
+// use independent credits, so neither queue can fill from control traffic.
+#define SD_JOBS 4
+#define SD_SLOTS 2
+static QueueHandle_t requests, replies;
+static unsigned admitted; // info_lock
+typedef struct {
+    httpd_req_t *req;
+    bool ram, ack, failed, last;
+    unsigned slot;
+    size_t bytes;
+    int64_t send_us, end_us;
+    bool attempted;
+} sd_job_t;
+typedef enum { TX_ERROR, TX_JSON, TX_BUSY, TX_BLOCK } tx_kind_t;
+typedef struct {
+    httpd_req_t *req;
+    tx_kind_t kind;
+    const char *text;
+    httpd_err_code_t error;
+    unsigned slot;
+    size_t size;
+    bool last, abort;
+} tx_msg_t;
+static uint8_t *payload[SD_SLOTS];
+// Accessed only by the FAT owner. HTTP owns each payload until its ACK.
+static struct {
+    httpd_req_t *req;
+    int fd;
+    char name[96], path[128];
+    bool busy, ram, small, failed, final_queued, reopen, occupied[SD_SLOTS];
+    unsigned iface;
+    uint8_t *dma;
+    size_t offset, length;
+} stream={.fd=-1};
+static void cancel_read(void){
+    if(stream.fd>=0){close(stream.fd);stream.fd=-1;}
+    if(stream.dma){heap_caps_free(stream.dma);stream.dma=NULL;}
+}
+static void abort_read(void){
+    if(stream.busy && !stream.ram && !stream.final_queued){
+        stream.failed=true;
+        cancel_read();
+    }
+}
+static bool protected_file(const char *name){
+    return stream.name[0] && !strcasecmp(name,stream.name);
+}
+static bool ram_pending; // protected by info_lock
 static char dir[24], live[96], dose[96];
 static uint8_t *buf;
 static wf_seg_reg_t *registry;
@@ -106,7 +159,12 @@ static bool space(void){
     }
     return true;
 }
+static void ov_reset(void);
+
 static void eject(void){
+    abort_read();
+
+    ov_reset();
     if(card){
         if(esp_vfs_fat_sdcard_unmount(ROOT,card)!=ESP_OK){
             state="unmount_error"; fault(state); return;
@@ -117,12 +175,12 @@ static void eject(void){
     ring=false;problem="";state="ejected"; capacity=avail=seconds_left=0;
     live[0]=dose[0]=0;
 }
-static void mount_sd(void){
+static void mount_sd(int khz){
     if(card) return;
     problem="";
     sdmmc_host_t host=SDSPI_HOST_DEFAULT();
     host.slot=SPI2_HOST;
-    host.max_freq_khz=10000;
+    host.max_freq_khz=khz;
     spi_bus_config_t cfg={.mosi_io_num=6,.miso_io_num=5,.sclk_io_num=7,
         .quadwp_io_num=-1,.quadhd_io_num=-1,.max_transfer_sz=4096};
     if(!bus && spi_bus_initialize(host.slot,&cfg,SDSPI_DEFAULT_DMA)!=ESP_OK){
@@ -135,7 +193,9 @@ static void mount_sd(void){
         .disk_status_check_enable=true};
     esp_err_t rc=esp_vfs_fat_sdspi_mount(ROOT,&host,&slot,&opt,&card);
     if(rc!=ESP_OK){
-        card=NULL; eject(); state="mount_error"; fault(esp_err_to_name(rc)); return;
+        card=NULL; eject();
+        if(khz>10000){mount_sd(10000);return;}
+        state="mount_error"; fault(esp_err_to_name(rc)); return;
     }
     if(!space()){eject(); state="io_error"; fault(state);return;}
     nvs_handle_t n;
@@ -173,14 +233,30 @@ static bool valid_name(const char *s){
 static void path_of(char *out,const char *name){
     snprintf(out,128,"%s/%.90s",dir,name);
 }
+static char overview_source[96];
 static bool active(const char *name){
-    return !strcasecmp(name,live)||!strcasecmp(name,dose);
+    return !strcasecmp(name,live)||!strcasecmp(name,dose)||!strcasecmp(name,overview_source);
 }
+#include "sd_dose.h"
 static bool remove_archive(const char *name){
-    if(!valid_name(name)||active(name))return false;
+    if(!valid_name(name)||active(name)||protected_file(name))return false;
     char p[128];path_of(p,name);
     struct stat st;
-    return !stat(p,&st)&&S_ISREG(st.st_mode)&&unlink(p)==0;
+    if(stat(p,&st)||!S_ISREG(st.st_mode)||unlink(p))return false;
+    if(strstr(name,".aswf")){
+        char csv[128];md_path(csv,name);
+        if(md_identity(csv,0)==2 && unlink(csv))fault("dose_cleanup");
+        char derived[144];
+        snprintf(derived,sizeof derived,"%s.wfo",p);
+        FILE *preview=fopen(derived,"rb");
+        if(preview){
+            uint32_t signature;
+            bool ours=fread(&signature,4,1,preview)==1 && signature==0x384f4657;
+            fclose(preview);
+            if(ours)unlink(derived);
+        }
+    }
+    return true;
 }
 static bool room(uint64_t needed){
     if(!space()){fault("io_error");return false;}
@@ -191,7 +267,7 @@ static bool room(uint64_t needed){
         char oldest[96]={0};
         struct dirent *e;
         while((e=readdir(d))){
-            if(!valid_name(e->d_name)||active(e->d_name)) continue;
+            if(!valid_name(e->d_name)||active(e->d_name)||protected_file(e->d_name)) continue;
             if(!*oldest||strcmp(e->d_name,oldest)<0) strcpy(oldest,e->d_name);
         }
         closedir(d);
@@ -363,26 +439,410 @@ static bool probe(void){
     if(f) fclose(f);
     return unlink(p)==0 && ok;
 }
-static esp_err_t send_file(httpd_req_t *req,const char *name){
-    char path[128];path_of(path,name);
-    FILE *f=fopen(path,"rb");
-    if(!f)return httpd_resp_send_err(req,HTTPD_404_NOT_FOUND,"not found");
-    httpd_resp_set_type(req,strstr(name,".aswf")?"application/octet-stream":"text/plain; charset=utf-8");
-    esp_err_t rc=ESP_OK;
-    size_t n;
-    while((n=fread(buf,1,BLOCK,f))!=0){
-        rc=httpd_resp_send_chunk(req,(char*)buf,n);
-        if(rc!=ESP_OK)break;
-    }
-    if(ferror(f))rc=ESP_FAIL;
-    fclose(f);
-    if(rc!=ESP_OK){httpd_sess_trigger_close(req->handle,httpd_req_to_sockfd(req));return rc;}
-    return httpd_resp_send_chunk(req,NULL,0);
+// SD worker only. Since boot, including previews and interrupted transfers.
+static uint64_t dl_read_us,dl_send_us,dl_bytes,dl_files;
+static uint64_t dl_blocks,dl_fallback;
+// SD worker only. Minima cover pre-allocation samples, not the whole heap lifetime.
+static size_t dl_dma_free,dl_dma_largest,dl_dma_min_free,dl_dma_min_largest;
+static uint64_t dl_dma_low_free,dl_dma_small_block,dl_dma_alloc_fail;
+static int64_t dl_max_read,dl_max_send;
+typedef struct {
+    uint64_t files,bytes,read_us,send_us,slow100,slow500;
+} transfer_t;
+enum {DL_OTHER,DL_LAN,DL_STA,DL_RAM};
+static const char *const labels[]={"other","lan","wifi","ram"};
+static transfer_t transfers[4];
+static unsigned ram_iface;
+
+// Classify by the accepted local IPv4 endpoint, not the default route.
+static bool local_match(const char *key,uint32_t addr){
+    esp_netif_t *net=esp_netif_get_handle_from_ifkey(key);
+    esp_netif_ip_info_t ip;
+    return net && esp_netif_is_netif_up(net) && esp_netif_get_ip_info(net,&ip)==ESP_OK &&
+           ip.ip.addr==addr;
 }
+static unsigned local_iface(httpd_req_t *req){
+    union {struct sockaddr sa;struct sockaddr_in v4;struct sockaddr_in6 v6;} local={0};
+    socklen_t len=sizeof local;
+    if(getsockname(httpd_req_to_sockfd(req),&local.sa,&len))return DL_OTHER;
+    uint32_t addr;
+    if(local.sa.sa_family==AF_INET)addr=local.v4.sin_addr.s_addr;
+    else if(local.sa.sa_family==AF_INET6){
+        static const uint8_t mapped[12]={0,0,0,0,0,0,0,0,0,0,255,255};
+        const uint8_t *ip=(const uint8_t *)&local.v6.sin6_addr;
+        if(memcmp(ip,mapped,sizeof mapped))return DL_OTHER;
+        memcpy(&addr,ip+12,sizeof addr);
+    }else return DL_OTHER;
+    if(!addr)return DL_OTHER;
+    bool lan=local_match("ETH_DEF",addr),sta=local_match("WIFI_STA_DEF",addr);
+    return lan==sta?DL_OTHER:(lan?DL_LAN:DL_STA);
+}
+// HTTP never touches a FAT descriptor, the shared SD buffer or SD counters.
+// Each admitted control job produces one reply. The sole file/RAM stream
+// produces one message per occupied slot. Queue capacity is SD_JOBS+SD_SLOTS.
+static esp_err_t enqueue_reply(tx_msg_t msg){
+    xQueueSend(replies,&msg,portMAX_DELAY); // capacity reserved at admission
+    return ESP_OK;
+}
+static esp_err_t reply_error(httpd_req_t *req,httpd_err_code_t code,const char *text){
+    return enqueue_reply((tx_msg_t){.req=req,.kind=TX_ERROR,.error=code,.text=text});
+}
+static esp_err_t reply_json(httpd_req_t *req,char *json){
+    if(!json)return reply_error(req,HTTPD_500_INTERNAL_SERVER_ERROR,"memory");
+    return enqueue_reply((tx_msg_t){.req=req,.kind=TX_JSON,.text=json});
+}
+static void sender(void *arg){
+    (void)arg;
+    bool broken=false; // only one stream, control replies can interleave
+    tx_msg_t m;
+    for(;;){
+        if(xQueueReceive(replies,&m,portMAX_DELAY)!=pdTRUE)continue;
+        sd_job_t ack={.ack=true,.last=m.last,.slot=m.slot};
+        bool block=m.kind==TX_BLOCK;
+        esp_err_t rc=ESP_OK;
+        if(!block){
+            if(m.kind==TX_JSON){
+                rc=httpd_resp_sendstr(m.req,m.text);
+                cJSON_free((void *)m.text);
+            }else if(m.kind==TX_BUSY){
+                httpd_resp_set_status(m.req,"503 Service Unavailable");
+                rc=httpd_resp_sendstr(m.req,"SD busy");
+            }else rc=httpd_resp_send_err(m.req,m.error,m.text);
+        }else{
+            if(m.abort)broken=true;
+            if(!broken && m.size){
+                int64_t start=esp_timer_get_time();
+                rc=httpd_resp_send_chunk(m.req,(const char *)payload[m.slot],m.size);
+                ack.send_us=esp_timer_get_time()-start;
+                ack.attempted=true;
+                if(rc==ESP_OK)ack.bytes=m.size;
+                else broken=true;
+            }
+            if(!broken && m.last){
+                int64_t start=esp_timer_get_time();
+                rc=httpd_resp_send_chunk(m.req,NULL,0);
+                ack.end_us=esp_timer_get_time()-start;
+                if(rc!=ESP_OK)broken=true;
+            }
+            ack.failed=broken;
+        }
+        if(!block || m.last){
+            if((block && broken) || rc!=ESP_OK)
+                httpd_sess_trigger_close(m.req->handle,httpd_req_to_sockfd(m.req));
+            httpd_req_async_handler_complete(m.req);
+            if(block)broken=false;
+        }
+        if(block){
+            xQueueSend(requests,&ack,portMAX_DELAY); // slot reserved until ACK
+        }else{
+            portENTER_CRITICAL(&info_lock);
+            admitted--;
+            portEXIT_CRITICAL(&info_lock);
+        }
+    }
+}
+
+static esp_err_t netstats(httpd_req_t *req){
+    // Four objects with six uint64 fields each fit in 1 KiB, even at UINT64_MAX.
+    char body[1024];
+    int used=snprintf(body,sizeof body,"{\"ok\":true,\"ram_iface\":\"%s\"",labels[ram_iface]);
+    for(unsigned i=0;i<4;i++){
+        transfer_t *s=&transfers[i];
+        if(used<0 || (size_t)used>=sizeof body)return reply_error(req,HTTPD_500_INTERNAL_SERVER_ERROR,"statistics");
+        int n=snprintf(body+used,sizeof body-used,
+            ",\"%s\":{\"files\":%" PRIu64 ",\"bytes\":%" PRIu64 ",\"read_us\":%" PRIu64
+            ",\"send_us\":%" PRIu64 ",\"slow100\":%" PRIu64 ",\"slow500\":%" PRIu64 "}",
+            labels[i],s->files,s->bytes,s->read_us,s->send_us,s->slow100,s->slow500);
+        if(n<0 || (size_t)n>=sizeof body-used)return reply_error(req,HTTPD_500_INTERNAL_SERVER_ERROR,"statistics");
+        used+=n;
+    }
+    body[used++]='}';
+    httpd_resp_set_type(req,"application/json");
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    char *copy=cJSON_malloc((size_t)used+1);
+    if(copy){memcpy(copy,body,used);copy[used]=0;}
+    return reply_json(req,copy);
+}
+static void account_send(transfer_t *s,int64_t elapsed,size_t bytes,bool data){
+    s->send_us+=elapsed;
+    if(elapsed>=100000)s->slow100++;
+    if(elapsed>=500000)s->slow500++;
+    s->bytes+=bytes;
+    if(s!=&transfers[DL_RAM]){
+        dl_send_us+=elapsed;
+        if(data && elapsed>dl_max_send)dl_max_send=elapsed;
+        dl_bytes+=bytes;
+    }
+}
+static void returned(const sd_job_t *job){
+    transfer_t *s=&transfers[stream.iface];
+    stream.occupied[job->slot]=false;
+    if(job->attempted)account_send(s,job->send_us,job->bytes,true);
+    if(job->failed)stream.failed=true;
+    if(job->last){
+        if(job->end_us || !job->failed)account_send(s,job->end_us,0,false);
+        if(!stream.failed){
+            s->files++;
+            if(!stream.ram)dl_files++;
+        }
+        portENTER_CRITICAL(&info_lock);
+        if(stream.ram)ram_pending=false;
+        admitted--;
+        portEXIT_CRITICAL(&info_lock);
+        memset(&stream,0,sizeof stream);
+        stream.fd=-1;
+    }
+}
+// One bounded slot at a time. No blocking wait for a sender or a free slot.
+// A successful response has exactly the initial stat length, even for logs.
+static bool fill_slot(unsigned slot){
+    uint8_t *out=payload[slot];
+    size_t target=stream.length-stream.offset;
+    size_t limit=stream.small?4096:BLOCK;
+    if(target>limit)target=limit;
+    if(stream.ram){
+        memset(out,0,target);
+    }else{
+        if(stream.fd<0){
+            stream.fd=open(stream.path,O_RDONLY);
+            if(stream.fd<0 || lseek(stream.fd,(off_t)stream.offset,SEEK_SET)!=(off_t)stream.offset)return false;
+        }
+        for(size_t pos=0;pos<target;){
+            size_t take=target-pos;
+            if(take>4096)take=4096;
+            int64_t t=esp_timer_get_time();
+            ssize_t n=read(stream.fd,stream.dma?stream.dma:out+pos,take);
+            int64_t elapsed=esp_timer_get_time()-t;
+            dl_read_us+=elapsed;
+            transfers[stream.iface].read_us+=elapsed;
+            if(elapsed>dl_max_read)dl_max_read=elapsed;
+            if(n<=0 || (size_t)n!=take)return false;
+            dl_blocks++;
+            if(stream.dma)memcpy(out+pos,stream.dma,take);
+            pos+=take;
+        }
+        // Do not retain an open FAT reader across append_line on a live log.
+        if(stream.reopen || target==stream.length-stream.offset){
+            int fd=stream.fd;stream.fd=-1;
+            if(close(fd))return false;
+        }
+    }
+    stream.offset+=target;
+    return true;
+}
+static void pump_stream(void){
+    for(unsigned slot=0;slot<SD_SLOTS && stream.busy && !stream.final_queued;slot++){
+        if(stream.occupied[slot])continue;
+        size_t start=stream.offset;
+        if(!stream.failed && !fill_slot(slot))stream.failed=true;
+        bool last=stream.failed || stream.offset==stream.length;
+        if(last){
+            cancel_read();
+            stream.final_queued=true;
+        }
+        stream.occupied[slot]=true;
+        enqueue_reply((tx_msg_t){.kind=TX_BLOCK,.req=stream.req,.slot=slot,
+                      .size=stream.offset-start,.last=last,.abort=stream.failed});
+    }
+}
+static esp_err_t ramtest(httpd_req_t *req){
+    if(stream.busy){
+        portENTER_CRITICAL(&info_lock);
+        ram_pending=false;
+        portEXIT_CRITICAL(&info_lock);
+        return enqueue_reply((tx_msg_t){.req=req,.kind=TX_BUSY});
+    }
+    ram_iface=local_iface(req);
+    httpd_resp_set_type(req,"application/octet-stream");
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    stream.busy=true;
+    stream.req=req;
+    stream.ram=true;
+    stream.iface=DL_RAM;
+    stream.length=1024*1024;
+    return ESP_OK;
+}
+static esp_err_t send_file(httpd_req_t *req,const char *name){
+    if(stream.busy)return enqueue_reply((tx_msg_t){.req=req,.kind=TX_BUSY});
+    path_of(stream.path,name);
+    struct stat st;
+    if(stat(stream.path,&st) || !S_ISREG(st.st_mode) || st.st_size<0 ||
+       (uint64_t)st.st_size>SIZE_MAX || (stream.fd=open(stream.path,O_RDONLY))<0)
+        return reply_error(req,HTTPD_404_NOT_FOUND,"not found");
+    stream.busy=true;
+    stream.req=req;
+    stream.length=(size_t)st.st_size;
+    stream.iface=local_iface(req);
+    stream.reopen=strstr(name,"_health.log") || strstr(name,"_dose.csv");
+    strcpy(stream.name,name);
+    char *suffix=strstr(stream.name,".wfo");
+    if(!suffix)suffix=strstr(stream.name,MD_SUFFIX);
+    if(suffix)*suffix=0; // protect the parent from delete/rotation as well
+    // Only the download uses internal memory. Leave the shared archive buffer
+    // in PSRAM and reserve internal heap for USB, networking and recording.
+    const uint32_t caps=MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
+    const size_t chunk=4096;
+    uint8_t *dma=NULL;
+    dl_dma_free=heap_caps_get_free_size(caps);
+    dl_dma_largest=heap_caps_get_largest_free_block(caps);
+    static bool sampled;
+    if(!sampled || dl_dma_free<dl_dma_min_free)dl_dma_min_free=dl_dma_free;
+    if(!sampled || dl_dma_largest<dl_dma_min_largest)dl_dma_min_largest=dl_dma_largest;
+    sampled=true;
+    if(dl_dma_free<chunk+12288)dl_dma_low_free++;
+    else if(dl_dma_largest<chunk)dl_dma_small_block++;
+    else{
+        dma=heap_caps_malloc(chunk,caps);
+        if(!dma)dl_dma_alloc_fail++;
+    }
+    if(!dma)dl_fallback++;
+    // Keep SD reads at 4 KiB. Restore sd10's 8 KiB HTTP payloads.
+    // tx=4 replays the original sd11 transfer for controlled comparisons.
+    char query[180],tx[8];
+    const bool small=httpd_req_get_url_query_str(req,query,sizeof query)==ESP_OK &&
+        httpd_query_key_value(query,"tx",tx,sizeof tx)==ESP_OK && !strcmp(tx,"4");
+    stream.dma=dma;
+    stream.small=small;
+    httpd_resp_set_type(req,strstr(name,MD_SUFFIX)?"text/csv; charset=utf-8":strstr(name,".aswf")?"application/octet-stream":"text/plain; charset=utf-8");
+    return ESP_OK;
+}
+/* Exclusively owned by the SD worker. The archive and its high water mark
+ * always take precedence. The derived file cannot evict an ASWF file. */
+#include "wf_overview.h"
+static struct {
+    wfo_t *work;
+    FILE *in,*out;
+    char dst[144],tmp[160];
+    uint32_t next,built,failed,hits,miss;
+    bool refresh;
+    int64_t scan;
+} ov;
+
+static void ov_close(int rc){
+    if(ov.in)fclose(ov.in);
+    if(ov.out){
+        bool ok=finish(ov.out);
+        if(rc==1 && ok && (!ov.refresh || unlink(ov.dst)==0) && rename(ov.tmp,ov.dst)==0){
+            ov.built++;
+            traffic+=ov.work->bytes+4;
+        }else{
+            unlink(ov.tmp);
+            if(rc==1)rc=-1;
+        }
+    }
+    if(rc<0)ov.failed++;
+    ov.in=ov.out=NULL;
+    overview_source[0]=0;
+}
+static void ov_reset(void){
+    ov_close(0);
+    free(ov.work);
+    memset(&ov,0,sizeof ov);
+}
+
+static bool ov_eligible(const wf_seg_reg_t *r){
+    return r->idx<=cursor && r->valid && (r->format==7 || r->format==8) && r->rid_ok && r->rows &&
+        r->finalized && r->clean==1 && !r->fin_err && r->step && r->t_first>=r->step;
+}
+static void ov_path(const wf_seg_reg_t *r,char *name){
+    char date[20];
+    stamp(date,r->t_first);
+    snprintf(name,96,"WF_%s_S%010" PRIu32 "_%s_seg_%010" PRIu32 ".aswf",date,r->session,owner,r->idx);
+}
+static void ov_tick(int64_t now){
+    if(!ov.out){
+        if(now<ov.scan)return;
+        int n=spectrogram_seg_registry_snapshot(registry,WF_SEG_REG_MAX);
+        uint32_t origin=0,last=0,step=0,session=0;
+        for(int i=0;i<n;i++){
+            wf_seg_reg_t *r=registry+i;
+            if(!r->rows)continue;
+            /* Same group boundaries as wfrGroup in waterfall.html. */
+            int64_t gap=(int64_t)r->t_first-last;
+            if(!step || r->step!=step || gap<-(int64_t)step ||
+               (session!=r->session && gap>2LL*step+120)){
+                origin=r->t_first>=r->step?r->t_first-r->step:0;
+                step=r->step;
+                last=0;
+            }
+            if(last<r->t_last)last=r->t_last;
+            session=r->session;
+            if(!ov_eligible(r)||r->idx<=ov.next)continue;
+            ov.next=r->idx;
+            char name[96],path[128];
+            ov_path(r,name);path_of(path,name);
+            snprintf(ov.dst,sizeof ov.dst,"%s.wfo",path);
+            struct stat st;
+            ov.refresh=false;
+            if(!stat(ov.dst,&st)){
+                // Flash eviction changes the visible origin, not the archived
+                // recording. Keep the existing phase; the viewer checks it.
+                uint32_t hdr[8];
+                FILE *old=fopen(ov.dst,"rb");
+                if(!old)return;
+                bool ours=fread(hdr,sizeof hdr,1,old)==1 && hdr[0]==0x384f4657 &&
+                    !memcmp(hdr+4,r->record_id,16);
+                fclose(old);
+                if(!ours || r->step>604800/12 ||
+                   (hdr[1]==r->step && hdr[3]==r->rows))
+                    return;
+                ov.refresh=true;
+            }else if(errno!=ENOENT)return;
+            if(stat(path,&st)||st.st_size!=r->bytes)return;
+            if(!space() || avail<RESERVE+16*1024*1024){ov.scan=now+300;return;}
+            if(!ov.work)ov.work=heap_caps_malloc(sizeof(wfo_t),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+            if(!ov.work){ov.scan=now+60;return;}
+            snprintf(ov.tmp,sizeof ov.tmp,"%s.%08" PRIX32 ".part",ov.dst,esp_random());
+            strcpy(overview_source,name);
+            ov.in=fopen(path,"rb");
+            if(ov.in)ov.out=create_new(ov.tmp);
+            if(!ov.out||!wfo_start(ov.work,ov.in,ov.out,r->record_id,r->step,origin,r->rows,r->bytes)){
+                ov_close(-1);return;
+            }
+            break;
+        }
+        if(!ov.out){ov.next=0;ov.scan=now+60;return;}
+    }
+    int rc=wfo_pump(ov.work,ov.in,ov.out);
+    if(rc)ov_close(rc);
+}
+static esp_err_t ov_send(httpd_req_t *req,const char *idx){
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    if(!card || strcmp(state,"ready"))goto miss;
+    char name[96]={0},path[128];
+    if(valid_name(idx) && !strncmp(idx+40,"seg_",4)){
+        // A canonical owned segment name is exactly 59 bytes. Resolve it
+        // independently of the rolling Flash registry, including after reboot.
+        strcpy(name,idx);
+    }else if(*idx && strlen(idx)<=10 && decimal(idx,strlen(idx))){
+        uint32_t id=strtoul(idx,NULL,10);
+        int n=spectrogram_seg_registry_snapshot(registry,WF_SEG_REG_MAX);
+        for(int i=0;i<n;i++){
+            const wf_seg_reg_t *r=registry+i;
+            if(r->idx!=id||!ov_eligible(r))continue;
+            ov_path(r,name);
+            break;
+        }
+    }
+    if(!*name)goto miss;
+    struct stat st;
+    path_of(path,name);
+    if(stat(path,&st)||!S_ISREG(st.st_mode)||st.st_size<130)goto miss;
+    strcat(name,".wfo");
+    path_of(path,name);
+    if(stat(path,&st)||!S_ISREG(st.st_mode)||st.st_size<59||st.st_size>512*1024+4)goto miss;
+    ov.hits++;
+    return send_file(req,name);
+miss:
+    ov.miss++;
+    return reply_error(req,HTTPD_404_NOT_FOUND,"no preview");
+}
+
 static void listing(cJSON *obj,int offset,bool segments){
     DIR *d=opendir(dir);
     if(!d){fault("directory_error");return;}
     if(!strcmp(problem,"directory_error"))problem="";
+    uint32_t dose_id=spectrogram_curve_id();
     cJSON *items=cJSON_AddArrayToObject(obj,"files");
     int seen=0,used=0;
     struct dirent *e;
@@ -397,6 +857,7 @@ static void listing(cJSON *obj,int offset,bool segments){
         cJSON_AddStringToObject(it,"name",e->d_name);
         cJSON_AddNumberToObject(it,"bytes",st.st_size);
         cJSON_AddBoolToObject(it,"active",active(e->d_name));
+        if(md_available(e->d_name,dose_id))cJSON_AddBoolToObject(it,"dose_csv",true);
         cJSON_AddItemToArray(items,it);
         used++;
     }
@@ -404,20 +865,28 @@ static void listing(cJSON *obj,int offset,bool segments){
 }
 
 
+
 static esp_err_t handle(httpd_req_t *req){
     char query[180]={0},name[96]={0},action[24]={0},page[12]={0};
     bool post=req->method==HTTP_POST;
     if(httpd_req_get_url_query_len(req)>0 && httpd_req_get_url_query_str(req,query,sizeof query)!=ESP_OK)
-        return httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"query");
+        return reply_error(req,HTTPD_400_BAD_REQUEST,"query");
     if(httpd_query_key_value(query,"name",name,sizeof name)!=ESP_OK)name[0]=0;
     httpd_query_key_value(query,"action",action,sizeof action);
     httpd_query_key_value(query,"offset",page,sizeof page);
+    if(!post && !strcmp(action,"overview"))return ov_send(req,name);
+    if(!post && !strcmp(action,"netstats"))return netstats(req);
     bool ok=true;
     if(post && !strcmp(action,"mount")){
-        if(!card){cursor=0;mount_sd();}
+        if(!card){
+            char clock[8]={0};
+            bool slow=httpd_query_key_value(query,"clk",clock,sizeof clock)==ESP_OK && !strcmp(clock,"10");
+            cursor=0;mount_sd(slow?10000:SDMMC_FREQ_DEFAULT);
+        }
         ok=card!=NULL;
     }else if(post && !strcmp(action,"eject")){
-        eject();ok=!card;
+        if(stream.name[0])ok=false;
+        else{eject();ok=!card;}
     }else if(card && !strcmp(state,"ready")){
         if(post){
             if(!strcmp(action,"ring-on"))ring=true;
@@ -428,12 +897,12 @@ static esp_err_t handle(httpd_req_t *req){
                 ok=remove_archive(name);
             }else ok=false;
         }else if(*name){
-            if(!valid_name(name))return httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"name");
+            if(!valid_name(name) && !md_request(name))return reply_error(req,HTTPD_400_BAD_REQUEST,"name");
             return send_file(req,name);
         }
     }else if(post||*name)ok=false;
     cJSON *o=cJSON_CreateObject();
-    if(!o)return httpd_resp_send_err(req,HTTPD_500_INTERNAL_SERVER_ERROR,"memory");
+    if(!o)return reply_error(req,HTTPD_500_INTERNAL_SERVER_ERROR,"memory");
     if(card&&!strcmp(state,"ready")){
         if(!space()){eject();state="io_error";fault(state);ok=false;}
         else if(!post)listing(o,atoi(page),!strcmp(action,"segments"));
@@ -446,20 +915,79 @@ static esp_err_t handle(httpd_req_t *req){
     cJSON_AddNumberToObject(o,"free",avail);
     cJSON_AddNumberToObject(o,"errors",faults);
     cJSON_AddNumberToObject(o,"copied",copied);
+    cJSON_AddStringToObject(o,"dose_state","embedded");
+    cJSON_AddNumberToObject(o,"dose_files",0);
+    cJSON_AddNumberToObject(o,"dose_skips",0);
+    cJSON_AddNumberToObject(o,"dose_errors",0);
     cJSON_AddNumberToObject(o,"last_segment",cursor);
+    cJSON_AddNumberToObject(o,"overview_built",ov.built);
+    cJSON_AddNumberToObject(o,"overview_failed",ov.failed);
+    cJSON_AddNumberToObject(o,"overview_hits",ov.hits);
+    cJSON_AddNumberToObject(o,"overview_miss",ov.miss);
+    cJSON_AddNumberToObject(o,"dl_read_us",dl_read_us);
+    cJSON_AddNumberToObject(o,"dl_send_us",dl_send_us);
+    cJSON_AddNumberToObject(o,"dl_bytes",dl_bytes);
+    cJSON_AddNumberToObject(o,"dl_files",dl_files);
+    int khz=0;
+    if(card && sdspi_host_get_real_freq(card->host.slot,&khz)!=ESP_OK)khz=0;
+    cJSON_AddNumberToObject(o,"dl_khz",khz);
+    cJSON_AddNumberToObject(o,"dl_blocks",dl_blocks);
+    cJSON_AddNumberToObject(o,"dl_fallback",dl_fallback);
+    cJSON_AddNumberToObject(o,"dl_dma_free",dl_dma_free);
+    cJSON_AddNumberToObject(o,"dl_dma_largest",dl_dma_largest);
+    cJSON_AddNumberToObject(o,"dl_dma_min_free",dl_dma_min_free);
+    cJSON_AddNumberToObject(o,"dl_dma_min_largest",dl_dma_min_largest);
+    cJSON_AddNumberToObject(o,"dl_dma_low_free",dl_dma_low_free);
+    cJSON_AddNumberToObject(o,"dl_dma_small_block",dl_dma_small_block);
+    cJSON_AddNumberToObject(o,"dl_dma_alloc_fail",dl_dma_alloc_fail);
+    cJSON_AddNumberToObject(o,"dl_max_read_us",dl_max_read);
+    cJSON_AddNumberToObject(o,"dl_max_send_us",dl_max_send);
+    cJSON_AddBoolToObject(o,"overview_busy",ov.out!=NULL);
     cJSON_AddBoolToObject(o,"ring",ring);
     if(seconds_left)cJSON_AddNumberToObject(o,"remaining_s",seconds_left);
     char *json=cJSON_PrintUnformatted(o);
     cJSON_Delete(o);
-    if(!json)return httpd_resp_send_err(req,HTTPD_500_INTERNAL_SERVER_ERROR,"memory");
+    if(!json)return reply_error(req,HTTPD_500_INTERNAL_SERVER_ERROR,"memory");
     httpd_resp_set_type(req,"application/json");
     httpd_resp_set_hdr(req,"Cache-Control","no-store");
-    esp_err_t rc=httpd_resp_sendstr(req,json);
-    cJSON_free(json);return rc;
+    return reply_json(req,json);
+}
+// Keep accepted downloads in order even when the next client request beats
+// the previous terminal ACK. These jobs already consume admission credits.
+// No card descriptor, preview hit, or DMA allocation until actual dispatch.
+static sd_job_t waiting[SD_JOBS];
+static unsigned waiting_count;
+static bool needs_stream(const sd_job_t *j){
+    if(j->ram)return true;
+    if(j->req->method!=HTTP_GET)return false;
+    char query[180],name[96],action[24]={0};
+    if(httpd_req_get_url_query_str(j->req,query,sizeof query)!=ESP_OK)return false;
+    httpd_query_key_value(query,"action",action,sizeof action);
+    if(!strcmp(action,"overview"))return true;
+    return strcmp(action,"netstats") &&
+        httpd_query_key_value(query,"name",name,sizeof name)==ESP_OK && name[0];
+}
+static void dispatch(const sd_job_t *j){
+    if(j->ram)ramtest(j->req);
+    else handle(j->req);
+}
+static void service_job(const sd_job_t *j){
+    if(j->ack)returned(j);
+    else if(stream.busy && needs_stream(j)){
+        // At most SD_JOBS-1 can wait because the current stream counts too.
+        waiting[waiting_count++]=*j;
+    }else dispatch(j);
+    while(!stream.busy && waiting_count){
+        sd_job_t next=waiting[0];
+        waiting_count--;
+        memmove(waiting,waiting+1,waiting_count*sizeof(*waiting));
+        dispatch(&next);
+    }
+    pump_stream();
 }
 static void worker(void *arg){
     int64_t next_log=0,next_snap=0,next_sync=0;
-    mount_sd();
+    mount_sd(SDMMC_FREQ_DEFAULT);
     for(;;){
         int64_t now=esp_timer_get_time()/1000000;
         if(card&&!strcmp(state,"ready")){
@@ -478,36 +1006,68 @@ static void worker(void *arg){
                 else seconds_left=0;
             }
         }
+        if(card && !stream.name[0] && !strcmp(state,"ready") && !uxQueueMessagesWaiting(requests)){
+            // Generate previews between user requests.
+            ov_tick(now);
+
+        }
         publish();
-        httpd_req_t *req;
-        if(xQueueReceive(requests,&req,pdMS_TO_TICKS(1000))){
-            handle(req);
-            httpd_req_async_handler_complete(req);
+        sd_job_t job;
+        if(xQueueReceive(requests,&job,ov.out && !stream.name[0] ? 1 : pdMS_TO_TICKS(1000))){
+            service_job(&job);
         }
     }
 }
 esp_err_t sd_request(httpd_req_t *req){
     if(req->method==HTTP_POST && !web_csrf_check(req))return ESP_FAIL;
-    httpd_req_t *cp=NULL;
-    if(!requests || !uxQueueSpacesAvailable(requests) || httpd_req_async_handler_begin(req,&cp)!=ESP_OK){
-        httpd_resp_set_status(req,"503 Service Unavailable");
-        return httpd_resp_sendstr(req,"SD busy");
+    sd_job_t job={0};
+    char query[32];
+    job.ram=req->method==HTTP_GET && httpd_req_get_url_query_str(req,query,sizeof query)==ESP_OK &&
+            !strcmp(query,"action=ramtest");
+    portENTER_CRITICAL(&info_lock);
+    bool busy=!requests || admitted>=SD_JOBS || (job.ram && ram_pending);
+    if(!busy){
+        admitted++;
+        if(job.ram)ram_pending=true;
     }
-    if(!xQueueSend(requests,&cp,0)){
-        httpd_resp_send_err(cp,HTTPD_500_INTERNAL_SERVER_ERROR,"busy");
-        httpd_req_async_handler_complete(cp);
+    portEXIT_CRITICAL(&info_lock);
+    if(!busy){
+        bool started=httpd_req_async_handler_begin(req,&job.req)==ESP_OK;
+        if(started){
+            if(xQueueSend(requests,&job,0)==pdTRUE)return ESP_OK;
+            httpd_resp_send_err(job.req,HTTPD_500_INTERNAL_SERVER_ERROR,"busy");
+            httpd_req_async_handler_complete(job.req);
+        }
+        portENTER_CRITICAL(&info_lock);
+        admitted--;
+        if(job.ram)ram_pending=false;
+        portEXIT_CRITICAL(&info_lock);
+        if(started)return ESP_OK;
     }
-    return ESP_OK;
+    httpd_resp_set_status(req,"503 Service Unavailable");
+    return httpd_resp_sendstr(req,"SD busy");
 }
 void sd_archive_init(void){
     buf=heap_caps_malloc(BLOCK,MALLOC_CAP_SPIRAM);
     snap=heap_caps_malloc(sizeof(*snap),MALLOC_CAP_SPIRAM);
     registry=heap_caps_malloc(WF_SEG_REG_MAX*sizeof(*registry),MALLOC_CAP_SPIRAM);
-    if(!buf||!snap||!registry){state="memory_error";publish();return;}
-    requests=xQueueCreate(3,sizeof(httpd_req_t *));
-    if(requests && xTaskCreate(worker,"sd_archive",10240,NULL,3,NULL)!=pdPASS){
-        vQueueDelete(requests);requests=NULL;
+    for(unsigned i=0;i<SD_SLOTS;i++){
+        payload[i]=heap_caps_malloc(BLOCK,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+        if(!payload[i])goto fail;
     }
-    if(!requests){state="memory_error";publish();}
+    if(!buf||!snap||!registry)goto fail;
+    requests=xQueueCreate(SD_JOBS+SD_SLOTS,sizeof(sd_job_t));
+    replies=xQueueCreate(SD_JOBS+SD_SLOTS,sizeof(tx_msg_t));
+    if(!requests || !replies)goto fail;
+    TaskHandle_t tx=NULL;
+    if(xTaskCreatePinnedToCore(sender,"sd_tx",6144,NULL,4,&tx,1)!=pdPASS)goto fail;
+    if(xTaskCreate(worker,"sd_archive",10240,NULL,3,NULL)==pdPASS)return;
+    vTaskDelete(tx);
+fail:
+    if(requests)vQueueDelete(requests);
+    if(replies)vQueueDelete(replies);
+    requests=replies=NULL;
+    for(unsigned i=0;i<SD_SLOTS;i++)heap_caps_free(payload[i]);
+    heap_caps_free(buf);heap_caps_free(snap);heap_caps_free(registry);
+    state="memory_error";publish();
 }
-

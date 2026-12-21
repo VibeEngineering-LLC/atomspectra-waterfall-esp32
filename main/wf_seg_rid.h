@@ -23,7 +23,7 @@ static inline bool wf_seg_rid_parse(const uint8_t *b, size_t n, uint8_t out[16])
 {
     static const char key[] = "\"record_id\":\"";
     const size_t kl = sizeof key - 1u;
-    if (b == NULL || out == NULL || n < 32u || memcmp(b, "ASW7", 4) != 0) return false;
+    if (b == NULL || out == NULL || n < 32u || (memcmp(b,"ASW7",4) && memcmp(b,"ASW8",4))) return false;
     uint32_t jl = (uint32_t)b[8] | (uint32_t)b[9] << 8 | (uint32_t)b[10] << 16 | (uint32_t)b[11] << 24;
     size_t end = (n - 32u < (size_t)jl) ? n : 32u + (size_t)jl;   /* JSON bytes actually present */
     for (size_t p = 32u; p + kl + 33u <= end; p++) {

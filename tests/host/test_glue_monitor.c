@@ -18,7 +18,8 @@ float spectrum_get_t1(void) { return NAN; }
 static int g_stub_mode;
 static float g_stub_k = 2.0f;
 int spectrogram_dose_mode(void) { return g_stub_mode; }
-uint32_t spectrogram_dose_gen(void) { return 0; }
+static uint32_t g_gen;
+uint32_t spectrogram_dose_gen(void) { return g_gen; }
 bool spectrogram_dose_delta_sum(const uint32_t *prev, const uint32_t *cur, float *out_wsum) { (void)prev; (void)cur; *out_wsum = 0.0f; return true; }
 float spectrogram_get_dose_k(void) { return g_stub_k; }
 static int g_snap_calls;   /* #DOSE-TOGGLE: сколько раз dose_sample() брал снимок спектра */
@@ -152,6 +153,35 @@ int main(void) {
     printf("INFO glue_mon_dose_off: cases=%d\n", off_cases);
   }
 
+  {
+    monitor_sample_t sample[4], legacy[4]; float rates[4];
+    uint32_t first, next, epoch, seq=s_last_seq;
+    g_stub_mode=2;
+    ring_push_dose(150,4,2,MON_T_NONE,0.25f);
+    ring_push(151,6,1,100);
+    ring_push_dose(155,7,4,-13,0.0f);
+    NCHECK("dose_count",monitor_copy_since_dose(seq,sample,4,&first,&next,&epoch,rates)==3);
+    NCHECK("dose_values",rates[0]==0.125f && isnan(rates[1]) && rates[2]==0.0f);
+    NCHECK("dose_cursor",first==seq+1 && next==seq+4 && epoch==s_epoch);
+    NCHECK("dose_legacy",monitor_copy_since(seq,legacy,4,NULL,NULL,NULL)==3 &&
+          !memcmp(sample,legacy,3*sizeof *sample));
+    g_stub_dose_en=false;
+    NCHECK("dose_disabled",monitor_copy_since_dose(seq,sample,4,NULL,NULL,NULL,rates)==3 &&
+          isnan(rates[0]) && isnan(rates[1]) && isnan(rates[2]));
+    g_stub_dose_en=true;
+    g_gen+=2;
+    NCHECK("dose_reload",monitor_copy_since_dose(seq,sample,4,NULL,NULL,NULL,rates)==3 &&
+          isnan(rates[0]) && isnan(rates[1]) && isnan(rates[2]));
+    s_dose_prev_ok=true;
+    ring_new_epoch();
+    NCHECK("dose_epoch",monitor_copy_since_dose(seq,sample,4,&first,&next,&epoch,rates)==0 &&
+          !s_dose_prev_ok && epoch==s_epoch && next==seq+4);
+    g_gen=0;
+    for (uint32_t j=0;j<s_cap+1;j++) ring_push_dose(j,j,2,MON_T_NONE,2.0f*j);
+    NCHECK("dose_wrap",monitor_copy_since_dose(seq,sample,4,&first,&next,&epoch,rates)==4 &&
+          sample[0].end_sec==1 && rates[0]==1.0f && rates[3]==4.0f);
+    printf("INFO dose series: duration, missing, disabled, reload, legacy, epoch, wrap OK\n");
+  }
   NCHECK("glue_mon_window", glue_sem_depth == 0);
   printf("INFO glue_monitor: samples=%d dur_sum=%" PRIu32 " windows=%d differ_y5=%d\n", NS, dsum, nw, differ_y5);
   if (g_failures) { printf("test_glue_monitor: %d CHECK(S) FAILED\n", g_failures); return 1; }

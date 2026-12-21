@@ -167,7 +167,7 @@ static esp_err_t h_status(httpd_req_t *req)
 {
     wf_status_t s;
     spectrogram_get_status(&s);
-    char buf[WF_STATUS_BUF];
+    char buf[WF_STATUS_BUF + 192];
     int n = snprintf(buf, sizeof(buf),
         "{\"recording\":%s,\"persist\":%s,\"flash_full\":%s,\"ready\":%s,"
         "\"interval_sec\":%" PRIu32 ",\"ring_capacity\":%" PRIu32 ",\"ring_count\":%" PRIu32 ","
@@ -187,6 +187,8 @@ static esp_err_t h_status(httpd_req_t *req)
         "\"phase_us\":[%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "],"
         "\"phase_max_us\":[%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "],"
         "\"write_errors\":%" PRIu32 ",\"fsync_errors\":%" PRIu32 ",\"unclosed_at_start\":%" PRIu32 ","
+        "\"recover_state\":\"%s\",\"recover_from_s\":%" PRIu32 ",\"recover_to_s\":%" PRIu32 ","
+        "\"recover_dur_s\":%" PRIu32 ",\"recover_counts\":%" PRIu32 ","
         "\"channels\":%d}",
         s.recording ? "true" : "false", s.persist ? "true" : "false",
         s.flash_full ? "true" : "false", s.ready ? "true" : "false",
@@ -202,6 +204,8 @@ static esp_err_t h_status(httpd_req_t *req)
         s.phase_us[0], s.phase_us[1], s.phase_us[2], s.phase_us[3], s.phase_us[4],
         s.phase_max_us[0], s.phase_max_us[1], s.phase_max_us[2], s.phase_max_us[3], s.phase_max_us[4],
         s.write_errors, s.fsync_errors, s.unclosed_at_start,
+        s.recovery.state ? s.recovery.state : "none", s.recovery.from_s, s.recovery.to_s,
+        s.recovery.dur_s, s.recovery.counts,
         WF_CHANNELS);
     if (n < 0 || n >= (int)sizeof(buf)) {   // ASWF v6: усечённый JSON не отдаём
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "status too long");
@@ -593,7 +597,9 @@ static esp_err_t h_history(httpd_req_t *req) {
                 step=strtoul(qv,NULL,10);
             if (!pack || !seg_mode || seg_every!=1 || !step || span<step || span>604800)
                 return httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"invalid aggregation");
-            if (want>128) want=128;
+            /* Retain the sd6 response bound unless the viewer opts in. */
+            bool wide = httpd_query_key_value(qs,"wide",qv,sizeof(qv))==ESP_OK && !strcmp(qv,"1");
+            if ((!wide || span / step < 4) && want > 128) want = 128;
         }
     }
     /* 3. "rows" is already the flash-row count the page still needs (it asks 256 minus
@@ -814,7 +820,7 @@ static int n42_stream_segment(n42_exp_t *x, uint32_t idx)
 
     uint8_t magic[4]; uint32_t hlen_le = 0;
     if (fread(magic, 1, 4, f) != 4) { x->skipped++; goto cleanup_close; }
-    if (!memcmp(magic, "ASW7", 4)) {
+    if (!memcmp(magic,"ASW7",4) || !memcmp(magic,"ASW8",4)) {
         wf_v7_cursor_t v7;
         if (!wf_v7_read_open(f, &v7) || v7.channels != WF_CHANNELS) {
             x->skipped++; goto cleanup_close;
@@ -1402,60 +1408,124 @@ static esp_err_t h_offload_set(httpd_req_t *req)
     return ESP_OK;
 }
 
-/* v3: GET /api/waterfall/dose_curve — статус загруженной кривой */
-static esp_err_t h_dose_curve_get(httpd_req_t *req)
+// All three handlers execute synchronously on the same HTTP server task.
+// Only a fully received and validated file can replace the current curve.
+#include <errno.h>
+#define CURVE_FILE "/storage/dose_curve.csv"
+#define CURVE_TMP  "/storage/dose_curve.tmp"
+#define CURVE_BAK  "/storage/dose_curve.bak"
+
+static esp_err_t curve_error(httpd_req_t *req, const char *status, const char *error)
 {
-    int n = spectrogram_get_dose_curve_n();
-    char resp[64];
-    snprintf(resp, sizeof(resp), "{\"n\":%d,\"mode\":\"%s\"}",
-             n, n > 0 ? "curve" : "scalar");
+    char json[96];
+    snprintf(json, sizeof json, "{\"ok\":false,\"error\":\"%s\"}", error);
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_sendstr(req, resp);
-    return ESP_OK;
+    httpd_resp_set_status(req, status);
+    return httpd_resp_sendstr(req, json);
 }
 
-/* v3: POST /api/waterfall/dose_curve — загрузить CSV-файл кривой */
+static esp_err_t curve_storage_error(httpd_req_t *req)
+{
+    return curve_error(req, "500 Internal Server Error", "storage");
+}
+
+static esp_err_t curve_status(httpd_req_t *req)
+{
+    int n;
+    const char *fmt, *state;
+    uint32_t id = spectrogram_dose_curve_status(&n, &fmt, &state);
+    bool ready = !strcmp(state, "ready");
+    const char *mode = ready ? "curve" : !strcmp(state, "none")
+        ? (spectrogram_dose_mode()==1 ? "scalar" : "none") : "unavailable";
+    char json[192];
+    snprintf(json, sizeof json,
+             "{\"ok\":true,\"n\":%d,\"format\":\"%s\",\"state\":\"%s\",\"active\":%s,\"mode\":\"%s\",\"curve_id\":%u}",
+             n, fmt, state, ready ? "true" : "false", mode, (unsigned)id);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, json);
+}
+
+static esp_err_t h_dose_curve_get(httpd_req_t *req)
+{
+    char query[96], raw[4];
+    if (httpd_req_get_url_query_str(req, query, sizeof query) != ESP_OK ||
+        httpd_query_key_value(query, "raw", raw, sizeof raw) != ESP_OK ||
+        strcmp(raw, "1")) return curve_status(req);
+
+    FILE *f = fopen(CURVE_FILE, "rb");
+    if (!f) return errno == ENOENT ? curve_error(req, "404 Not Found", "no_curve")
+                                   : curve_storage_error(req);
+    httpd_resp_set_type(req, "text/csv; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
+    char buf[1024];
+    size_t n;
+    bool ok = true;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) {
+        if (httpd_resp_send_chunk(req, buf, n) != ESP_OK) { ok = false; break; }
+    }
+    if (ferror(f)) ok = false;
+    if (fclose(f)) ok = false;
+    return ok ? httpd_resp_send_chunk(req, NULL, 0) : ESP_FAIL;
+}
+
 static esp_err_t h_dose_curve_set(httpd_req_t *req)
 {
     if (!web_csrf_check(req)) return ESP_FAIL;
-    int len = req->content_len;
-    if (len <= 0 || len > 64 * 1024) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad size");
-        return ESP_FAIL;
+    size_t left = req->content_len;
+    if (!left || left > 64 * 1024) {
+        curve_error(req, "400 Bad Request", "invalid_curve");
+        return ESP_FAIL; // unread request body
     }
-    FILE *f = fopen("/storage/dose_curve.csv", "w");
-    if (!f) {
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "FS error");
-        return ESP_FAIL;
-    }
+    FILE *f = fopen(CURVE_TMP, "wb");
+    if (!f) { curve_storage_error(req); return ESP_FAIL; }
     char buf[512];
-    int remaining = len;
-    while (remaining > 0) {
-        int to_read = remaining < (int)sizeof(buf) ? remaining : (int)sizeof(buf);
-        int rd = httpd_req_recv(req, buf, to_read);
-        if (rd <= 0) { fclose(f); unlink("/storage/dose_curve.csv"); return ESP_FAIL; }
-        fwrite(buf, 1, rd, f);
-        remaining -= rd;
+    bool ok = true, invalid = false;
+    while (left) {
+        int rd = httpd_req_recv(req, buf, left < sizeof buf ? left : sizeof buf);
+        if (rd <= 0) { fclose(f); unlink(CURVE_TMP); return ESP_FAIL; }
+        if (memchr(buf, 0, rd)) invalid = true;
+        if (ok && fwrite(buf, 1, rd, f) != (size_t)rd) ok = false;
+        left -= (size_t)rd;
     }
-    fclose(f);
-    spectrogram_load_dose_curve();
-    int n = spectrogram_get_dose_curve_n();
-    char resp[64];
-    snprintf(resp, sizeof(resp), "{\"ok\":true,\"n\":%d}", n);
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_sendstr(req, resp);
-    return ESP_OK;
+    if (fflush(f) || fsync(fileno(f))) ok = false;
+    if (fclose(f)) ok = false;
+    if (!ok) { unlink(CURVE_TMP); return curve_storage_error(req); }
+    int points=0;
+    if (invalid || !spectrogram_validate_dose_curve(CURVE_TMP, &points, NULL)) {
+        unlink(CURVE_TMP);
+        if (points<0) return curve_error(req, "503 Service Unavailable", "no_memory");
+        return curve_error(req, "400 Bad Request", "invalid_curve");
+    }
+    // On boot the loader restores the backup if power failed between renames.
+    bool saved = rename(CURVE_FILE, CURVE_BAK) == 0;
+    if (!saved && errno != ENOENT) {
+        unlink(CURVE_TMP);
+        return curve_storage_error(req);
+    }
+    if (rename(CURVE_TMP, CURVE_FILE)) {
+        if (saved && rename(CURVE_BAK, CURVE_FILE)) ESP_LOGE(TAG, "Curve restore failed");
+        unlink(CURVE_TMP);
+        return curve_storage_error(req);
+    }
+    if (!spectrogram_load_dose_curve()) {
+        if (saved ? rename(CURVE_BAK, CURVE_FILE) : unlink(CURVE_FILE))
+            return curve_storage_error(req);
+        if (!spectrogram_load_dose_curve()) return curve_storage_error(req);
+        return curve_error(req, "503 Service Unavailable", "no_memory");
+    }
+    if (saved && unlink(CURVE_BAK)) ESP_LOGW(TAG, "Stale backup after curve update");
+    return curve_status(req);
 }
 
-/* v3: POST /api/waterfall/dose_curve/clear — удалить кривую */
 static esp_err_t h_dose_curve_clear(httpd_req_t *req)
 {
     if (!web_csrf_check(req)) return ESP_FAIL;
-    unlink("/storage/dose_curve.csv");
-    spectrogram_load_dose_curve();
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_sendstr(req, "{\"ok\":true,\"n\":0}");
-    return ESP_OK;
+    if (unlink(CURVE_BAK) && errno != ENOENT) return curve_storage_error(req);
+    if (unlink(CURVE_FILE) && errno != ENOENT) return curve_storage_error(req);
+    if (!spectrogram_load_dose_curve()) return curve_storage_error(req);
+    return curve_status(req);
 }
 
 /* v3: GET /api/waterfall/dose_k */
@@ -1583,7 +1653,7 @@ static esp_err_t wf_dl_async(httpd_req_t *req, esp_err_t (*h)(httpd_req_t *), vo
         return wf_dl_busy(req);
     }
     j->req = cp; j->h = h; j->cnt = cnt;
-    if (xTaskCreatePinnedToCore(wf_dl_task, "wf_dl", WF_DL_STACK, j, 5, NULL, 1) != pdPASS) {
+    if (xTaskCreatePinnedToCore(wf_dl_task, "wf_dl", WF_DL_STACK, j, h == h_history ? 1 : 5, NULL, 1) != pdPASS) {
         // Живой гейт 1.2.30: крупнейший свободный блок внутренней RAM ~7 КБ — стек может не поместиться. Не отказ, а прежнее
         // поведение: обработчик выполняется здесь же (поток httpd занят, как до 1.2.30), копия запроса закрывается как обычно.
         free(j);

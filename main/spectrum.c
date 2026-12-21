@@ -1,4 +1,5 @@
-﻿#include "atomspectra.h"
+﻿#include "sd14_trace.h"
+#include "atomspectra.h"
 #include "calib_autoread.h"  // #AWF-12: calib_is_missing/calib_read_is_success
 #include "spectrum_http_cache.h"  // #AWF-12b R5: spectrum_http_cache_invalidate
 #include "spectrum_t1.h"
@@ -1798,6 +1799,7 @@ bool spectrum_autosave_begin(void)
             http_io_gate_leave();
             return false;
         }
+        sd14_set_phase(SD14_AS_OPEN);
         FILE *f = fopen(AUTOSAVE_TMP_FILE, "ab");
         if (!f) {
             flash_quiet_writer_unlock();
@@ -1831,6 +1833,7 @@ bool spectrum_autosave_begin(void)
         return false;
     }
     unlink(AUTOSAVE_TMP_FILE);
+    sd14_set_phase(SD14_AS_OPEN);
     int64_t t_open0 = esp_timer_get_time();
     FILE *f = fopen(AUTOSAVE_TMP_FILE, "wb");
     int64_t open_us = esp_timer_get_time() - t_open0;
@@ -1868,10 +1871,11 @@ void spectrum_autosave_pump(void)
     if (s_as_off >= s_as_total) {
         if (!flash_quiet_can_start_slice()) return;
         if (!http_io_gate_try_enter()) return;
-        if (!flash_quiet_writer_lock(pdMS_TO_TICKS(50))) {
+        if (!flash_quiet_try_slice(pdMS_TO_TICKS(50))) {
             http_io_gate_leave();
             return;
         }
+        sd14_set_phase(SD14_AS_COMMIT);
         fflush(s_as_fp);
         if (fclose(s_as_fp) != 0) {
             s_as_fp = NULL;
@@ -1912,7 +1916,7 @@ void spectrum_autosave_pump(void)
         }
         if (!flash_quiet_can_start_slice()) break;
         if (!http_io_gate_try_enter()) break;
-        if (!flash_quiet_writer_lock(pdMS_TO_TICKS(50))) {
+        if (!flash_quiet_try_slice(pdMS_TO_TICKS(50))) {
             http_io_gate_leave();
             break;
         }
@@ -1921,6 +1925,7 @@ void spectrum_autosave_pump(void)
         if (chunk > s_as_total - s_as_off) chunk = s_as_total - s_as_off;
 
         int64_t t0 = esp_timer_get_time();
+        sd14_set_phase(SD14_AS_WRITE);
         size_t n = fwrite((const uint8_t *)s_as_snap + s_as_off, 1, chunk, s_as_fp);
         int64_t dt = esp_timer_get_time() - t0;
         flash_quiet_writer_unlock();

@@ -33,6 +33,11 @@ void monitor_init(void);
 size_t monitor_copy_since(uint32_t since, monitor_sample_t *out, size_t max,
                           uint32_t *out_first_seq, uint32_t *out_next_seq,
                           uint32_t *out_epoch);
+// Same epoch, cursors and ring indices. Optional rates[max] is in uSv/h.
+// NAN marks unavailable, disabled, uncalibrated or pre-activation samples.
+size_t monitor_copy_since_dose(uint32_t since, monitor_sample_t *out, size_t max,
+                          uint32_t *out_first_seq, uint32_t *out_next_seq,
+                          uint32_t *out_epoch, float *rates);
 
 // 1.2.36 #MX-14: SMA «отношение сумм за окно» прямо по кольцу, под s_lock, без копии (monitor_window.h).
 // w_sec клампится к [1, ёмкость кольца]. *sum_counts / *sum_dur — Σcounts / Σdur последних сэмплов, пока Σdur < W

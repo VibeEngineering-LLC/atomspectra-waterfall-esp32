@@ -228,6 +228,7 @@ static uint32_t        s_prev[WF_CHANNELS];
 static uint32_t        s_prev_total = 0;
 static uint32_t        s_prev_time  = 0;
 static bool            s_prev_valid = false;
+static bool            s_prev_live = false;
 static bool            s_pre_rst_valid = false;
 static bool            s_ref_pending  = false;
 static uint32_t        s_wf_resync_seen = 0;
@@ -248,7 +249,7 @@ static bool seg_finalize(void)
     g_fin_calls++;
     if (!g_fin_ok) {
         if (g_fin_keeps_fp) return false;   /* v6-style refusal: the file stays open (start's abandon branch) */
-        /* ASWF 7: aswf7_close/aswf7_abort always drop the file, even when the closure fails */
+        /* ASWF 7: aswf8_close/aswf8_abort always drop the file, even when the closure fails */
         if (s_seg_fp) { fclose(s_seg_fp); s_seg_fp = NULL; }
         s_seg_rows = 0;
         s_seg_cur  = 0xFFFFFFFFu;
@@ -372,7 +373,7 @@ bool spectrum_get_snapshot_wf(spectrum_data_t *sp, uint32_t *resync)
 }
 static bool wf_base_zero(void) { return true; }
 
-/* ── 11b. ASWF 7 writer (1.2.42, commit 0b511a3): segment rows go through wf_v7_append_sync,
+/* ── 11b. ASWF 7 writer (1.2.42, commit 0b511a3): segment rows go through wf_v8_append_sync,
    not fwrite_quiet_slices. The writer API is stubbed: g_fw_calls counts appended rows and
    g_last_row keeps the last appended row (session/seq/time/duration). seg_cal_n is the real
    function (extracted into fn_spectrogram.inc). ──────────────────── */
@@ -381,26 +382,27 @@ static bool wf_base_zero(void) { return true; }
 #include "wf_v7_store.h"
 static uint8_t      *s_g64 = NULL;   /* NULL: RAW16 payload (code 2), no G64 packing */
 static int64_t       s_seg_opened_us = 0;
-static aswf7_writer  s_v7;
+static aswf8_writer  s_v8;
 static int           s_seg_cal_n = 0;
 static char          s_seg_serial[sizeof(((spectrum_data_t *)0)->serial_number)];
 static uint64_t      s_write_samples = 0, s_write_us_total = 0;
 uint64_t wf_v7_append_us, wf_v7_sync_us;
-static aswf7_row     g_last_row;
+static aswf8_row     g_last_row;
 static int           g_append_rc = 0;
 uint32_t wf_v7_pack_row(const uint16_t *v, uint32_t n, uint8_t *out, size_t cap, uint8_t *code)
 { (void)v; (void)n; (void)out; (void)cap; (void)code; return 0; }
-bool wf_v7_rotate_before(const aswf7_writer *w, uint32_t payload_len, uint64_t limit)
+bool wf_v8_rotate_before(const aswf8_writer *w, uint32_t payload_len, uint64_t limit)
 { (void)w; (void)payload_len; (void)limit; return false; }
-int wf_v7_append_sync(aswf7_writer *w, const aswf7_row *row, uint8_t *work, size_t cap)
+int wf_v8_append_sync(aswf8_writer *w, const aswf8_row *row, uint8_t tag, float dose, uint8_t *work, size_t cap)
 {
+    (void)tag; (void)dose;
     (void)w; (void)work; (void)cap;
     g_fw_calls++;
     g_last_row = *row;
     g_last_pack_fp = s_seg_fp;
     return g_append_rc;
 }
-void aswf7_abort(aswf7_writer *w) { (void)w; }
+void aswf8_abort(aswf8_writer *w) { (void)w; }
 /* 1.2.45: record info of the open segment (session/seq/time/step for the record list) */
 #include "wf_seg_info.h"
 static wf_seg_info_t s_seg_info;
@@ -469,6 +471,7 @@ static void reset_env(void)
     s_seg_last_fsync_us = 0;
     s_fs_flushed = 0;
     s_prev_valid = false;
+    s_prev_live = false;
     s_pre_rst_valid = false;
     s_ref_pending = false;
     s_wf_resync_seen = 0;

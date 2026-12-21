@@ -1,0 +1,43 @@
+--- usb_host.c
++++ usb_host.c
+@@ -72,6 +72,7 @@
+         } flags;
+         uint32_t num_urb_inflight;
+         usbh_ep_event_t last_event;
++        int64_t pending_us;
+     } dynamic;
+     // Constant members do no change after claiming the interface thus do not require a critical section
+     struct {
+@@ -409,6 +410,8 @@
+ 
+ // ------------------- Client Related ----------------------
+ 
++extern int64_t esp_timer_get_time(void);
++extern void in21_dispatch(usb_transfer_t *, int64_t);
+ static bool endpoint_callback(usbh_ep_handle_t ep_hdl, usbh_ep_event_t ep_event, void *user_arg, bool in_isr)
+ {
+     ep_wrapper_t *ep_wrap = (ep_wrapper_t *)user_arg;
+@@ -419,6 +422,7 @@
+     ep_wrap->dynamic.last_event = ep_event;
+     // Add the EP to the client's pending list if it's not in the list already
+     if (!ep_wrap->dynamic.flags.pending) {
++        ep_wrap->dynamic.pending_us = esp_timer_get_time();
+         ep_wrap->dynamic.flags.pending = 1;
+         TAILQ_REMOVE(&client_obj->dynamic.idle_ep_tailq, ep_wrap, dynamic.tailq_entry);
+         TAILQ_INSERT_TAIL(&client_obj->dynamic.pending_ep_tailq, ep_wrap, dynamic.tailq_entry);
+@@ -764,6 +768,7 @@
+         TAILQ_REMOVE(&client_obj->dynamic.pending_ep_tailq, ep_wrap, dynamic.tailq_entry);
+         TAILQ_INSERT_TAIL(&client_obj->dynamic.idle_ep_tailq, ep_wrap, dynamic.tailq_entry);
+         ep_wrap->dynamic.flags.pending = 0;
++        int64_t event_us = ep_wrap->dynamic.pending_us;
+         usbh_ep_event_t last_event = ep_wrap->dynamic.last_event;
+         uint32_t num_urb_dequeued = 0;
+ 
+@@ -785,6 +790,7 @@
+             while (urb != NULL) {
+                 // Clear the transfer's in-flight flag to indicate the transfer is no longer in-flight
+                 urb->usb_host_inflight = false;
++                in21_dispatch(&urb->transfer, num_urb_dequeued == 0 ? event_us : 0);
+                 urb->transfer.callback(&urb->transfer);
+                 num_urb_dequeued++;
+                 usbh_ep_dequeue_urb(ep_wrap->constant.ep_hdl, &urb);

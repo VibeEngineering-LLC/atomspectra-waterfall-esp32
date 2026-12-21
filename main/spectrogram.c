@@ -1,3 +1,4 @@
+#include "sd14_trace.h"
 #include "atomspectra.h"
 #include "spectrogram.h"
 #include "hist_drop_diag.h"
@@ -11,6 +12,8 @@
 #include "wf_seg_rid.h"         // 1.2.45: record_id из шапки ASWF 7 для /segments (host-pure)
 #include "wf_seg_rebuild_range.h"  // М3: [g0,g1) для leftover после неудачной очистки (host-pure)
 #include "calib_export.h"
+#include "spectrum_calib_meta.h"
+#include "dosecurve_engine.h"
 #include "wf_ref_plan.h"        // #AUD-DUP1: опора первой строки после перезагрузки (host-pure)
 #include "wf_tail_plan.h"       // #RST-TAIL: писать ли строку на этом тике (host-pure)
 #include "wf_v7_store.h"
@@ -86,6 +89,9 @@ static uint32_t        *s_baseline;     // PSRAM: 8192×uint32 — снимок 
 static uint32_t       *s_ref_bins;      /* PSRAM: опора из wf_ref.bin до первого живого снимка */
 static wf_ref_hdr_t    s_ref_hdr;
 static wf_ref_choice_t s_ref_choice = WF_REF_FORCE_RESYNC;
+static char            s_ref_serial[sizeof s_snap->serial_number];
+static bool            s_prev_live;     /* no new REF1 from an autosave or an empty reset */
+static uint32_t        s_prev_gen;      /* user reset generation of the published snapshot */
 static bool            s_ref_pending;   /* restore: первый живой снимок ещё не пришёл */
 /* #AUD-RST: опора последней строки до Сброса — на случай, если прибор Сброс не выполнит */
 static uint32_t       *s_pre_rst_bins;  /* PSRAM; NULL — правка выключена, прежнее поведение */
@@ -104,7 +110,13 @@ static bool wf_base_zero(void)
 static float            s_dose_k;       // µSv/h per cps из NVS (0.0 → NaN в dose_rate строк)
 static float           *s_dose_lut;     // PSRAM: 8192×float LUT кривой МД (NULL → scalar k)
 static int              s_dose_curve_n; // точек загружено (0 → scalar k)
-static volatile uint32_t s_dose_gen;   // #DOSE-A: поколение кривой/коэффициента; НЕЧЁТНОЕ — идёт (пере)загрузка LUT
+static uint32_t s_dose_gen;    // protected by s_dose_lock, advances by two
+static SemaphoreHandle_t s_dose_lock;
+static dc_table_t *s_curve;
+static spectrum_calib_meta_t s_curve_cal;
+typedef enum { DC_NONE, DC_READY, DC_WAIT, DC_BAD_CAL, DC_BAD_FILE, DC_NO_MEM } dc_state_t;
+static dc_state_t s_curve_state;
+
 
 static wf_status_t       s_status;
 static wf_row_cb_t       s_row_cb;
@@ -118,7 +130,7 @@ static SemaphoreHandle_t s_fs_lock;  // защищает файловые опе
 
 // Состояние текущего открытого сегмента (под s_fs_lock).
 static FILE     *s_seg_fp;
-static aswf7_writer s_v7;
+static aswf8_writer s_v8;
 static uint64_t s_write_us_total, s_write_samples;
 static uint32_t  s_seg_cur = 0xFFFFFFFFu;  // индекс открытого сегмента (0xFFFFFFFF = нет)
 static uint32_t  s_seg_next;               // следующий индекс для нового сегмента
@@ -142,7 +154,7 @@ static uint32_t  s_seg_zombie = 0xFFFFFFFFu; // AUD-ASW126 #2: delivered, unlink
 // а не s_fs_lock: httpd не должен вставать на секундных удержаниях писателя (#FW-61).
 _Static_assert(WF_PIN_UNLINK_SLOTS == 4, "initializer below lists exactly 4 slots");
 static wf_pull_pin_t s_pull_pin = {
-    .pull = WF_PIN_NONE,
+    .used = 0,
     .unlinking = { WF_PIN_NONE, WF_PIN_NONE, WF_PIN_NONE, WF_PIN_NONE },
 };
 static portMUX_TYPE  s_pin_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -221,7 +233,7 @@ static void reg_add(uint32_t idx, uint32_t seg_seq, int64_t started_at)
     s_seg_reg[i].g0         = 0;      // #FW-19: диапазон строк сессии неизвестен (g0==g1),
     s_seg_reg[i].g1         = 0;      // seg_open_new выставит его для сегмента этой сессии
     s_seg_reg[i].finalized  = false;
-    s_seg_reg[i].format     = 7;
+    s_seg_reg[i].format     = 8;
     s_seg_reg[i].clean      = 0;
     s_seg_reg[i].fin_err    = 0;
     s_seg_reg[i].valid      = true;
@@ -376,7 +388,7 @@ static void   fqs_wait(void *c)      { (void)c; wait_flash_quiet(); }
 static bool   fqs_lock(void *c)      { (void)c; return flash_quiet_writer_lock(flash_quiet_writer_lock_ticks()); }
 static void   fqs_unlock(void *c)    { (void)c; flash_quiet_writer_unlock(); }
 static bool   fqs_can_start(void *c) { (void)c; return flash_quiet_can_start_slice(); }
-static size_t fqs_write(void *c, const uint8_t *s, size_t n) { return fwrite(s, 1, n, (FILE *)c); }
+static size_t fqs_write(void *c, const uint8_t *s, size_t n) { sd14_set_phase(SD14_WF_WRITE); return fwrite(s, 1, n, (FILE *)c); }
 static bool fwrite_quiet_slices(FILE *f, const uint8_t *src, size_t len)
 {
     static const flash_quiet_slices_ops_t ops = { fqs_wait, fqs_lock, fqs_unlock, fqs_can_start, fqs_write };
@@ -507,106 +519,206 @@ static void settings_load(void)
     nvs_close(h);
 }
 #define DOSE_CURVE_PATH       "/storage/dose_curve.csv"
-#define DOSE_CURVE_MAX_POINTS 512
+#define DOSE_CURVE_BACKUP     "/storage/dose_curve.bak"
 
-static void build_dose_lut(const float *ch_arr, const float *k_arr, int n)
+static const char *dc_format(const dc_table_t *t)
 {
-    if (!s_dose_lut || n <= 0) return;
-    int pi = 0;
-    for (int ci = 0; ci < WF_CHANNELS; ci++) {
-        float ch = (float)ci;
-        if (n == 1) { s_dose_lut[ci] = k_arr[0]; continue; }
-        if (ch <= ch_arr[0])   { s_dose_lut[ci] = k_arr[0];   continue; }
-        if (ch >= ch_arr[n-1]) { s_dose_lut[ci] = k_arr[n-1]; continue; }
-        while (pi + 1 < n - 1 && ch_arr[pi + 1] <= ch) pi++;
-        float t = (ch - ch_arr[pi]) / (ch_arr[pi+1] - ch_arr[pi]);
-        s_dose_lut[ci] = k_arr[pi] + t * (k_arr[pi+1] - k_arr[pi]);
-    }
+    return !t ? "none" : t->energy ? "dosecurve-v1" : "channel";
 }
 
-static void dose_curve_load_impl(void)
+// Parse in PSRAM, outside the reader lock. No shared staging data.
+static dc_state_t dc_read(const char *path,dc_table_t **out)
 {
-    if (!s_dose_lut) { s_dose_curve_n = 0; return; }
-    static float ch_buf[DOSE_CURVE_MAX_POINTS];
-    static float k_buf[DOSE_CURVE_MAX_POINTS];
-    int n = 0;
-    FILE *f = fopen(DOSE_CURVE_PATH, "r");
-    if (!f) { s_dose_curve_n = 0; ESP_LOGI(TAG, "dose_curve: no file"); return; }
-    char line[80];
-    while (fgets(line, sizeof(line), f) && n < DOSE_CURVE_MAX_POINTS) {
-        char *p = line;
-        while (*p == ' ' || *p == '\t') p++;
-        if (*p == '#' || *p == '\n' || *p == '\r' || *p == '\0') continue;
-        if (*p != '.' && (*p < '0' || *p > '9')) continue; // заголовок
-        float ch, k;
-        if (sscanf(p, "%f,%f", &ch, &k) == 2 && ch >= 0.0f && ch < WF_CHANNELS && k >= 0.0f)
-            ch_buf[n] = ch, k_buf[n] = k, n++;
-    }
-    fclose(f);
-    if (n < 1) { s_dose_curve_n = 0; ESP_LOGW(TAG, "dose_curve: 0 valid points"); return; }
-    // insertion sort по channel
-    for (int i = 1; i < n; i++) {
-        float tc = ch_buf[i], tk = k_buf[i]; int j = i - 1;
-        while (j >= 0 && ch_buf[j] > tc) { ch_buf[j+1] = ch_buf[j]; k_buf[j+1] = k_buf[j]; j--; }
-        ch_buf[j+1] = tc; k_buf[j+1] = tk;
-    }
-    build_dose_lut(ch_buf, k_buf, n);
-    s_dose_curve_n = n;
-    ESP_LOGI(TAG, "dose_curve: %d points loaded", n);
+    *out=NULL;
+    FILE *f=fopen(path,"rb");
+    if (!f) return errno==ENOENT ? DC_NONE : DC_BAD_FILE;
+    dc_table_t *t=heap_caps_malloc(sizeof *t,MALLOC_CAP_SPIRAM);
+    if (!t) { fclose(f); return DC_NO_MEM; }
+    bool ok=dc_parse(f,t,WF_CHANNELS);
+    if (fclose(f) || !ok) { free(t); return DC_BAD_FILE; }
+    *out=t;
+    return DC_READY;
 }
 
-// #DOSE-A: публичная загрузка кривой = обёртка над прежним телом (dose_curve_load_impl). Поколение нечётное на время
-// пересборки LUT на месте и чётное после: monitor_task отбрасывает сэмплы, посчитанные по полупересобранной LUT.
-void spectrogram_load_dose_curve(void)
+bool spectrogram_validate_dose_curve(const char *path,int *n,const char **format)
 {
-    s_dose_gen++;
-    dose_curve_load_impl();
-    s_dose_gen++;
+    dc_table_t *t=NULL;
+    dc_state_t status=path && s_dose_lock && s_dose_lut ? dc_read(path,&t) : DC_NO_MEM;
+    bool ok=status==DC_READY;
+    if (n) *n=t?t->n:(status==DC_NO_MEM?-1:0);
+    if (format) *format=dc_format(t);
+    free(t);
+    return ok;
 }
 
-// 0 = нет МД (ни кривой, ни k), 1 = scalar (k, µSv/h на 1 cps), 2 = curve (LUT по каналам). Кривая приоритетнее k.
-int spectrogram_dose_mode(void)
+// Readers take this mutex for their entire LUT operation. Never allocate or
+// access the filesystem during rebuild. The calibration snapshot is ~112 B.
+static void dc_refresh_locked(bool force)
 {
-    if (s_dose_lut && s_dose_curve_n > 0) return 2;
-    if (s_dose_k > 0.0f && s_dose_k < 1.0e30f) return 1;
-    return 0;
-}
-
-uint32_t spectrogram_dose_gen(void) { return s_dose_gen; }
-
-// Σ (cur[i]-prev[i]) * lut[i] по каналам, µSv/h·с (float, нулевые Δ пропускаются). false: режим не curve, LUT нет,
-// либо где-то cur[i] < prev[i] (откат гистограммы = сброс) — вызывающий не смешивает такой сэмпл с остальными.
-bool spectrogram_dose_delta_sum(const uint32_t *prev, const uint32_t *cur, float *out_wsum)
-{
-    if (!s_dose_lut || s_dose_curve_n <= 0 || !prev || !cur || !out_wsum) return false;
-    float w = 0.0f;
-    for (int i = 0; i < WF_CHANNELS; i++) {
-        uint32_t c = cur[i], p = prev[i];
-        if (c == p) continue;
-        if (c < p) return false;
-        w += (float)(c - p) * s_dose_lut[i];
+    if (!s_curve) return;
+    if (s_curve->energy) {
+        spectrum_calib_meta_t m;
+        spectrum_get_calib_meta(&m); // validity of the spectrum itself is independent
+        if (!force && s_curve_cal.calib_valid==m.calib_valid &&
+            s_curve_cal.calib_order==m.calib_order &&
+            !memcmp(s_curve_cal.calibration,m.calibration,sizeof m.calibration)) return;
+        s_curve_cal=m;
+    } else if (!force) return;
+    s_dose_gen+=2;
+    if (s_curve->energy && (!s_curve_cal.calib_valid ||
+            calib_coeffs_all_zero(s_curve_cal.calibration,CALIB_COEFFS))) {
+        s_curve_state=DC_WAIT;
+        return;
     }
-    *out_wsum = w;
+    s_curve_state=dc_build(s_curve,s_curve_cal.calibration,s_curve_cal.calib_order,
+                           s_dose_lut,WF_CHANNELS) ? DC_READY : DC_BAD_CAL;
+}
+
+static bool dc_enter(void)
+{
+    if (!s_dose_lock) return false;
+    xSemaphoreTake(s_dose_lock,portMAX_DELAY);
+    dc_refresh_locked(false);
     return true;
 }
-int spectrogram_get_dose_curve_n(void) { return s_dose_curve_n; }
-
-float spectrogram_compute_dose_rate(const uint16_t *bins, uint32_t dur)
+static void dc_leave(void)
 {
+    xSemaphoreGive(s_dose_lock);
+}
+
+// No dc_enter here. A saved ASWF segment has its own calibration.
+uint32_t spectrogram_curve_id(void)
+{
+    if (!s_dose_lock) return 0;
+    xSemaphoreTake(s_dose_lock,portMAX_DELAY);
+    uint32_t id=s_curve && s_curve->energy ? s_curve->id : 0;
+    dc_leave();
+    return id;
+}
+
+bool spectrogram_curve_copy(dc_table_t *out,uint32_t *id)
+{
+    if (id) *id=0;
+    if (!s_dose_lock || !out) return false;
+    xSemaphoreTake(s_dose_lock,portMAX_DELAY);
+    bool ok=s_curve && s_curve->energy;
+    if (ok) {
+        memcpy(out,s_curve,sizeof *out);
+        if (id) *id=s_curve->id;
+    }
+    dc_leave();
+    return ok;
+}
+
+bool spectrogram_load_dose_curve(void)
+{
+    if (!s_dose_lock) return false;
+    dc_table_t *next=NULL;
+    dc_state_t state=dc_read(DOSE_CURVE_PATH,&next);
+    if (next && !s_dose_lut) { free(next); next=NULL; state=DC_NO_MEM; }
+    bool ok=state==DC_READY || state==DC_NONE;
+    xSemaphoreTake(s_dose_lock,portMAX_DELAY);
+    if (!ok && s_curve) { dc_leave(); return false; } // keep previous valid data for rollback
+    dc_table_t *old=s_curve;
+    s_curve=next;
+    s_dose_curve_n=next?next->n:0;
+    s_curve_state=state;
+    if (next) dc_refresh_locked(true);
+    else s_dose_gen+=2;
+    dc_leave();
+    free(old);
+    return ok;
+}
+
+uint32_t spectrogram_dose_curve_status(int *n,const char **format,const char **state)
+{
+    static const char *const names[]={"none","ready","no_calibration",
+        "invalid_calibration","invalid_file","no_memory"};
+    bool held=dc_enter();
+    if (n) *n=held?s_dose_curve_n:0;
+    if (format) *format=held?dc_format(s_curve):"none";
+    if (state) *state=held?names[s_curve_state]:"no_memory";
+    uint32_t id=held && s_curve && s_curve->energy ? s_curve->id : 0;
+    if (held) dc_leave();
+    return id;
+}
+
+int spectrogram_get_dose_curve_n(void)
+{
+    int n;
+    spectrogram_dose_curve_status(&n,NULL,NULL);
+    return n;
+}
+
+int spectrogram_dose_mode(void)
+{
+    if (!dc_enter()) return 0;
+    int mode=s_curve_state==DC_READY ? 2 :
+        (s_curve_state==DC_NONE && s_dose_k>0 && s_dose_k<1.0e30f ? 1 : 0);
+    dc_leave();
+    return mode;
+}
+
+uint32_t spectrogram_dose_gen(void)
+{
+    if (!dc_enter()) return 1;
+    uint32_t gen=s_dose_gen;
+    dc_leave();
+    return gen;
+}
+
+bool spectrogram_dose_delta_sum(const uint32_t *prev,const uint32_t *cur,float *out_wsum)
+{
+    if (!prev || !cur || !out_wsum || !dc_enter()) return false;
+    bool ok=s_curve_state==DC_READY;
+    float w=0;
+    for (int i=0;ok && i<WF_CHANNELS;i++) {
+        if (cur[i]<prev[i]) ok=false;
+        else if (cur[i]!=prev[i]) w+=(float)(cur[i]-prev[i])*s_dose_lut[i];
+    }
+    dc_leave();
+    if (!ok || !isfinite(w)) return false;
+    *out_wsum=w;
+    return true;
+}
+
+static float row_dose(const uint16_t *bins, uint32_t dur, uint8_t *tag)
+{
+    *tag = 0;
     uint32_t nan_bits = 0x7FC00000u;
     float result;
     memcpy(&result, &nan_bits, 4);
-    if (dur == 0) return result;
+    if (!bins || dur == 0) return result;
+#ifdef DC_MAX
+    if (!dc_enter()) return result;
+    if (s_curve_state!=DC_READY && s_curve_state!=DC_NONE) {
+        dc_leave();
+        return result;
+    }
+#endif
     if (s_dose_lut && s_dose_curve_n > 0) {
         double wsum = 0.0;
         for (int i = 0; i < WF_CHANNELS; i++) wsum += (double)bins[i] * s_dose_lut[i];
         result = (float)(wsum / (double)dur);
+        *tag = 12;
     } else if (s_dose_k > 0.0f) {
         uint64_t total = 0;
         for (int i = 0; i < WF_CHANNELS; i++) total += bins[i];
         result = ((float)total / (float)dur) * s_dose_k;
+        *tag = 2;
     }
+#ifdef DC_MAX
+    dc_leave();
+    if (!isfinite(result)) memcpy(&result,&nan_bits,4);
+#endif
+    if (!isfinite(result) || result < 0) *tag = 0;
     return result;
+}
+
+float spectrogram_compute_dose_rate(const uint16_t *bins, uint32_t dur)
+{
+    uint8_t tag;
+    return row_dose(bins,dur,&tag);
 }
 
 static void settings_save(uint32_t interval_sec, bool persist)
@@ -647,7 +759,8 @@ size_t wf7_port_write(const void *ptr, size_t size, size_t n, FILE *f)
 int wf7_port_flush(FILE *f)
 {
     wait_flash_quiet();
-    if (!flash_quiet_writer_lock(flash_quiet_writer_lock_ticks())) return EOF;
+    if (!flash_quiet_writer_lock_in_window(25)) return EOF;
+    sd14_set_phase(SD14_WF_FLUSH);
     int rc = fflush(f);
     flash_quiet_writer_unlock();
     return rc;
@@ -657,6 +770,7 @@ int wf7_port_close(FILE *f)
     wait_flash_quiet();
     /* Ownership must never be lost while FILE is still open. */
     if (!flash_quiet_writer_lock(portMAX_DELAY)) return EOF;
+    sd14_set_phase(SD14_WF_CLOSE);
     int rc = fclose(f);
     flash_quiet_writer_unlock();
     return rc;
@@ -665,10 +779,11 @@ static int v7_sync(FILE *f, void *context)
 {
     (void)context;
     wait_flash_quiet();
-    if (!flash_quiet_writer_lock(flash_quiet_writer_lock_ticks())) {
+    if (!flash_quiet_writer_lock_in_window(25)) {
         LOCK(); s_status.fsync_errors++; UNLOCK();
         return -1;
     }
+    sd14_set_phase(SD14_WF_SYNC);
     int rc = fsync(fileno(f));
     flash_quiet_writer_unlock();
     if (rc) { LOCK(); s_status.fsync_errors++; UNLOCK(); }
@@ -693,17 +808,17 @@ static bool seg_finalize(void)
 {
     if (!s_seg_fp) return true;
     hist_drop_diag_wf_flash_begin("finalize");
-    int rc = aswf7_close(&s_v7);
-    s_seg_fp = s_v7.f;
+    int rc = aswf8_close(&s_v8);
+    s_seg_fp = s_v8.f;
     if (s_seg_fp) { /* refusal before writing, e.g. generation exhaustion */
-        aswf7_abort(&s_v7);
+        aswf8_abort(&s_v8);
         s_seg_fp = NULL;
     }
     char path[80]; seg_path(path, sizeof path, s_seg_cur);
     struct stat sb;
     uint32_t bytes = stat(path, &sb) == 0 ? (uint32_t)sb.st_size : 0;
     uint32_t err = s_seg_row_err;
-    if (rc != ASWF7_OK || !s_v7.closed_size || bytes != s_v7.closed_size)
+    if (rc != ASWF8_OK || !s_v8.closed_size || bytes != s_v8.closed_size)
         err |= WF_FIN_NOT_FINALIZED;
     s_last_fin_err = err;
     LOCK();
@@ -713,7 +828,7 @@ static bool seg_finalize(void)
     reg_mark_finalized(s_seg_cur, s_seg_rows, bytes);
     int ri = reg_find(s_seg_cur);
     if (ri >= 0) {
-        s_seg_reg[ri].format = 7;
+        s_seg_reg[ri].format = 8;
         s_seg_reg[ri].clean = err ? WF6_CLEAN_FALSE : WF6_CLEAN_TRUE;
         s_seg_reg[ri].fin_err = (uint8_t)err;
     }
@@ -767,13 +882,13 @@ static bool seg_open_new(void)
         hist_drop_diag_wf_flash_end(); return false;
     }
     uint8_t id[16]; esp_fill_random(id, sizeof id);
-    memset(&s_v7, 0, sizeof s_v7);
+    memset(&s_v8, 0, sizeof s_v8);
     spectrum_get_meta(s_snap); /* serial/calibration belong to the immutable header */
     size_t jl = wf_v7_seg_json(s_v7_json, sizeof s_v7_json, id, s_snap->calibration,
                                seg_cal_n(s_snap), s_snap->serial_number);
-    int rc = jl ? aswf7_create(&s_v7, f, (const uint8_t *)s_v7_json, (uint32_t)jl, WF_CHANNELS,
-                               ASWF7_MASK_APPEND, v7_sync, NULL) : ASWF7_E_ARG;
-    if (rc != ASWF7_OK) {
+    int rc = jl ? aswf8_create(&s_v8, f, (const uint8_t *)s_v7_json, (uint32_t)jl, WF_CHANNELS,
+                               ASWF8_MASK_APPEND, v7_sync, NULL) : ASWF8_E_ARG;
+    if (rc != ASWF8_OK) {
         wf7_port_close(f); /* SDK transfers ownership only on success. */
         struct stat failed;
         uint32_t bytes = stat(path, &failed) == 0 ? (uint32_t)failed.st_size : 0;
@@ -783,7 +898,7 @@ static bool seg_open_new(void)
         reg_mark_finalized(idx, 0, bytes);
         int ri = reg_find(idx);
         if (ri >= 0) {
-            s_seg_reg[ri].format = 7;
+            s_seg_reg[ri].format = 8;
             s_seg_reg[ri].clean = WF6_CLEAN_FALSE;
             s_seg_reg[ri].fin_err = WF_FIN_NOT_FINALIZED;
         }
@@ -799,7 +914,7 @@ static bool seg_open_new(void)
     s_seg_cal_n = seg_cal_n(s_snap);
     long now = (long)time(NULL);
     long started = now >= (long)WF_SANE_EPOCH ? now : 0;
-    s_seg_fp = s_v7.f;
+    s_seg_fp = s_v8.f;
     s_seg_cur = idx;
     s_seg_seq = idx;
     s_seg_rows = 0;
@@ -812,7 +927,7 @@ static bool seg_open_new(void)
     reg_add(idx, s_seg_seq, started);
     reg_set_rid(idx, true, id);   // 1.2.45: тот же id, что записан в шапку
     int ri = reg_find(idx);
-    if (ri >= 0) s_seg_reg[ri].bytes = (uint32_t)s_v7.end;
+    if (ri >= 0) s_seg_reg[ri].bytes = (uint32_t)s_v8.end;
     reg_set_range(idx, s_fs_flushed);
     UNLOCK();
     hist_drop_diag_wf_flash_end();
@@ -1152,8 +1267,8 @@ static seg_scan_t seg_scan(FILE *f, uint32_t idx, uint32_t bytes)
     uint8_t sig[4];
     rewind(f);
     if (fread(sig, 1, sizeof sig, f) != sizeof sig) return out;
-    if (!memcmp(sig, "ASW7", 4)) {
-        out.format = 7; out.seq = idx; out.clean = WF6_CLEAN_FALSE;
+    if (!memcmp(sig,"ASW7",4) || !memcmp(sig,"ASW8",4)) {
+        out.format = sig[3]-'0'; out.seq = idx; out.clean = WF6_CLEAN_FALSE;
         {   /* 1.2.45: record_id from the header prefix + JSON; the reader below starts after the signature again */
             uint8_t hb[WF_SEG_RID_PROBE];
             rewind(f);
@@ -1211,11 +1326,11 @@ static void seg_reconcile(void)
             if (!f) continue;
             seg_scan_t scan = seg_scan(f, idx, (uint32_t)sb.st_size);
             fclose(f);
-            if (scan.format == 7 && scan.clean != WF6_CLEAN_TRUE && wf_v7_recover_file(path) &&
+            if ((scan.format == 7 || scan.format == 8) && scan.clean != WF6_CLEAN_TRUE && (scan.format==8 ? wf_v8_recover_file(path) : wf_v7_recover_file(path)) &&
                 stat(path, &sb) == 0 && (f = fopen(path, "rb"))) { /* rescan the recovered file */
                 scan = seg_scan(f, idx, (uint32_t)sb.st_size); fclose(f);
             }
-            if (scan.format == 7 && scan.clean != WF6_CLEAN_TRUE) unclosed++;
+            if ((scan.format == 7 || scan.format == 8) && scan.clean != WF6_CLEAN_TRUE) unclosed++;
             else if ((scan.format == 6 && scan.clean == WF6_CLEAN_FALSE) || !scan.format) unclosed++;
             flash_max_seq = wf_seg_seq_fold_max(flash_max_seq, scan.seq);
             LOCK();
@@ -1258,6 +1373,7 @@ static void ring_push(const uint16_t *row, uint16_t dur, float temp, const wf_ro
 }
 void spectrogram_init(void)
 {
+    s_dose_lock = xSemaphoreCreateMutex();
     s_lock    = xSemaphoreCreateMutex();
     s_fs_lock = xSemaphoreCreateMutex();
     memset(&s_status, 0, sizeof(s_status));
@@ -1334,12 +1450,21 @@ void spectrogram_init(void)
     if (s_fs_quiet_sig) spectrum_add_commit_listener(s_fs_quiet_sig);
     s_tail_done = xSemaphoreCreateBinary();   // #RST-TAIL
     s_tail_mtx  = xSemaphoreCreateMutex();
+    // Recover only on boot, before either worker starts.
+    struct stat dc_stat;
+    if (stat(DOSE_CURVE_PATH,&dc_stat)!=0 && errno==ENOENT &&
+        stat(DOSE_CURVE_BACKUP,&dc_stat)==0 && rename(DOSE_CURVE_BACKUP,DOSE_CURVE_PATH)!=0) {
+        s_curve_state=DC_BAD_FILE;
+        ESP_LOGE(TAG,"dose curve backup recovery failed");
+    } else if (!spectrogram_load_dose_curve()) {
+        ESP_LOGW(TAG,"dose curve unavailable");
+    }
     // wf_fs_task (consumer, prio 2 < producer): весь flash-I/O (opendir/readdir +
     // snprintf шапки на стеке → 8192). Producer prio 3 всегда вытесняет — такт точнее.
     xTaskCreatePinnedToCore(wf_fs_task, "wf_fs", 8192, NULL, 2, &s_wf_fs_task, 1);
     // stack 8192: producer теперь без FS, но оставляем запас (snapshot + row_cb).
     xTaskCreatePinnedToCore(wf_task, "wf", 8192, NULL, 3, NULL, 1);
-    spectrogram_load_dose_curve(); // попытка; FS смонтирована в main до вызова init()
+
 }
 
 // #FW-6: запись одной строки в сегмент. Вызывается ТОЛЬКО из wf_fs_task без
@@ -1370,7 +1495,7 @@ static bool seg_write_row(const uint8_t *row, uint16_t dur, float temp, const wf
     bool rotate = s_seg_fp && (wf6_must_close(&s_v6, s_seg_rows, g) ||
                   s_seg_rec_session != s_v6.rec_session ||
                   ph[0] - s_seg_opened_us >= wf_seg_max_age_us(WF_SEG_MAX_AGE_SEC, s_seg_interval) ||   /* F14: segment age max(3600 s, 4 intervals), checked when a row arrives */
-                  wf_v7_rotate_before(&s_v7, plen, WF_SEG_MAX_BYTES));
+                  wf_v8_rotate_before(&s_v8, plen, WF_SEG_MAX_BYTES));
     if (s_seg_fp && !rotate) {
         spectrum_get_meta(s_snap);
         LOCK(); uint32_t iv = s_status.interval_sec; UNLOCK();
@@ -1395,7 +1520,7 @@ static bool seg_write_row(const uint8_t *row, uint16_t dur, float temp, const wf
         else { s_seg_open_fail++; wf6_note_cause(&s_v6, ASWF6_F_GAP_OPEN_FAIL); }
     }
     if (!s_seg_fp) { FSUNLOCK(); return false; }
-    aswf7_row r = {
+    aswf8_row r = {
         .t = meta->ts ? (int64_t)meta->ts * INT64_C(10000000) : INT64_MIN,
         .d_us = (uint64_t)dur * UINT64_C(1000000),
         .session = s_v6.rec_session, .seq = g, .code = code,
@@ -1403,7 +1528,7 @@ static bool seg_write_row(const uint8_t *row, uint16_t dur, float temp, const wf
     };
     ph[3] = esp_timer_get_time();
     int64_t started = ph[3];
-    int rc = wf_v7_append_sync(&s_v7, &r, s_row_pack, WF_V7_WORK_BYTES);
+    int rc = wf_v8_append_sync(&s_v8, &r, meta->dose_tag, meta->dose, s_row_pack, WF_V7_WORK_BYTES);
     uint64_t elapsed = (uint64_t)(esp_timer_get_time() - started);
     LOCK();
     s_write_samples++;
@@ -1419,9 +1544,9 @@ static bool seg_write_row(const uint8_t *row, uint16_t dur, float temp, const wf
     if (rc) s_status.write_errors++;
     UNLOCK();
     if (rc) {
-        s_seg_row_err |= rc == ASWF7_E_SYNC ? WF_FIN_ROW_FSYNC : WF_FIN_ROW_WRITE;
+        s_seg_row_err |= rc == ASWF8_E_SYNC ? WF_FIN_ROW_FSYNC : WF_FIN_ROW_WRITE;
         s_last_fin_err = s_seg_row_err | WF_FIN_NOT_FINALIZED;   /* F18: the real reason in /status */
-        aswf7_abort(&s_v7); s_seg_fp = NULL;
+        aswf8_abort(&s_v8); s_seg_fp = NULL;
         seg_reg_close_dropped(s_seg_cur, s_seg_rows);
         wf6_note_lost(&s_v6, 1, ASWF6_F_GAP_WRITE_FAIL);
         v6_seg_finalized(s_last_fin_err);
@@ -1439,7 +1564,7 @@ static bool seg_write_row(const uint8_t *row, uint16_t dur, float temp, const wf
     wf_seg_info_t pub = s_seg_info;   // F1: пока у строк сегмента нет длительности, шаг открытого сегмента — интервал
     pub.step = wf_seg_info_open_step(&s_seg_info, s_seg_interval);
     reg_set_info(s_seg_cur, &pub);
-    reg_update_open(s_seg_cur, s_seg_rows, (uint32_t)s_v7.end, g + 1);
+    reg_update_open(s_seg_cur, s_seg_rows, (uint32_t)s_v8.end, g + 1);
     UNLOCK();
     FSUNLOCK();
     return true;
@@ -1477,30 +1602,49 @@ static void wf_task(void *arg)
             if (rs == s_wf_resync_seen) s_pre_rst_valid = false;
         }
         uint32_t now_time = spectrum_get_current()->total_time_sec;
-        if (!wf_tail_should_row(tail_force, now_time, s_prev_time, iv)) continue;   /* #RST-TAIL: force — хвост перед Сбросом */
+        wf_recover_t recovery = {0};
+        uint32_t commits = 0;
+        if (s_ref_pending) {
+            /* The initial USB commit may arrive before a whole nominal interval.
+             * A timeout/semaphore notification alone is not proof of publication. */
+            spectrum_get_sweep_stats(&commits, NULL);
+            if (!commits) continue;
+        } else if (!wf_tail_should_row(tail_force, now_time, s_prev_time, iv)) continue;
 
         uint32_t resync_seq;
+        uint32_t gen = spectrum_reset_gen();
         spectrum_get_snapshot_wf(s_wf_snap, &resync_seq);
-        // #AUD-DUP1: снимок автосейва — не опора первой строки (двойной счёт). Первый живой
-        // снимок после restore: опора последней строки прошлой загрузки или resync без строки.
+        s_prev_gen = gen;
+        s_prev_live = s_wf_snap->valid;
         if (s_ref_pending) {
+            if (!wf_recover_live(commits, s_wf_snap->valid)) continue;
+            uint32_t folds = 0;
+            spectrum_get_base_info(NULL, NULL, &folds);
+            bool reset_seen = folds || gen || spectrum_reset_gen() ||
+                              resync_seq - s_wf_resync_seen > 1u;
+            const wf_ref_hdr_t *ref = (s_ref_choice == WF_REF_USE_FILE) ? &s_ref_hdr : NULL;
+            bool recover = wf_recover_check(&recovery, ref, s_ref_bins, s_wf_snap->bins,
+                    WF_CHANNELS, s_wf_snap->total_time_sec, s_wf_snap->total_counts,
+                    reset_seen, s_ref_serial, s_wf_snap->serial_number);
+            /* Consume U-3 only with a verified channel-by-channel continuation
+             * or a no-row resync. Never use current.bin as the row baseline. */
             s_ref_pending = false;
-            memcpy(s_prev, wf_ref_first_prev(s_ref_choice, s_ref_bins, s_wf_snap->bins),
-                   WF_CHANNELS * sizeof(uint32_t));
-            s_prev_valid = (wf_ref_first_writes_row(s_ref_choice) || s_wf_snap->valid) && wf_base_zero();   /* #AUD-RST */
-            if (wf_ref_first_writes_row(s_ref_choice)) {
-                s_prev_total = s_ref_hdr.prev_total;
-                s_prev_time  = s_ref_hdr.prev_time;
-                ESP_LOGW(TAG, "restore: first row against the last row of the previous boot (t=%" PRIu32 ")", s_prev_time);
-            } else {
-                s_wf_resync_seen = resync_seq;
+            s_wf_resync_seen = resync_seq;
+            s_prev_valid = wf_base_zero();
+            if (!recover) {
+                memcpy(s_prev, s_wf_snap->bins, WF_CHANNELS * sizeof(uint32_t));
                 s_prev_total = s_wf_snap->total_counts;
-                s_prev_time  = s_wf_snap->total_time_sec;
-                if (s_baseline) memcpy(s_baseline, s_wf_snap->bins, WF_CHANNELS * sizeof(uint32_t));
-                ESP_LOGW(TAG, "restore: no saved reference -- reference resync (t=%" PRIu32 "s), no row", s_prev_time);
+                s_prev_time = s_wf_snap->total_time_sec;
+                if (s_baseline) memcpy(s_baseline, s_prev, WF_CHANNELS * sizeof(uint32_t));
                 v6_resync_no_row();
+                LOCK();
+                s_status.recovery = recovery;
+                UNLOCK();
                 continue;
             }
+            memcpy(s_prev, s_ref_bins, WF_CHANNELS * sizeof(uint32_t));
+            s_prev_total = s_ref_hdr.prev_total;
+            s_prev_time = s_ref_hdr.prev_time;
         }
         // У-3: первый коммит после valid=false без подтверждённого сброса (старт без
         // current.bin, Reset не выполнен прибором) несёт ВЕСЬ набор прибора — строкой
@@ -1576,10 +1720,11 @@ static void wf_task(void *arg)
 
         wf_row_meta_t meta;
         v6_row_meta(&meta, sat_ch, sat_lost, reset, dev_time_back);
-        meta.dose = spectrogram_compute_dose_rate(s_row, dur);   // единственный расчёт дозы строки
+        meta.dose = row_dose(s_row, (dt > UINT16_MAX || sat_ch) ? 0 : dur, &meta.dose_tag);   // единственный расчёт дозы строки
 
         LOCK();
         ring_push(s_row, dur, temp_v, &meta);
+        if (recovery.state) s_status.recovery = recovery;
         s_status.total_rows++;
         s_status.ring_count = s_count;
         uint32_t idx = s_status.total_rows - 1;
@@ -1711,7 +1856,7 @@ void spectrogram_restore(void)
         if (rbytes == sizeof(s_ref_hdr) && s_ref_bins) {
             rbytes += fread(s_ref_bins, 1, WF_CHANNELS * sizeof(uint32_t), rf);
         }
-        if (fgetc(rf) != EOF) rbytes++; /* файл длиннее ожидаемого — не проходит проверку */
+        if (fgetc(rf) != EOF || ferror(rf)) rbytes = 0; /* trailing data or incomplete read */
         fclose(rf);
 
         s_ref_choice = wf_ref_pick(&s_ref_hdr, s_ref_bins, rbytes, WF_CHANNELS, boot_config_get_session());
@@ -1743,10 +1888,15 @@ void spectrogram_restore(void)
     LOCK();
     memcpy(s_prev, s_snap->bins, WF_CHANNELS * sizeof(uint32_t));
     s_prev_total          = s_snap->total_counts;
-    s_prev_time           = s_snap->total_time_sec;   /* до первого живого снимка гейт времени идёт по автосейву, как раньше */
+    s_prev_time           = s_snap->total_time_sec;   /* pending recovery bypasses the interval gate */
     s_prev_valid          = s_snap->valid && b0;   /* #AUD-RST */
     s_pre_rst_valid       = false;
-    s_ref_pending = true;                             /* опору подставит wf_task на первом живом снимке */
+    memcpy(s_ref_serial, s_snap->serial_number, sizeof s_ref_serial);
+    s_ref_serial[sizeof s_ref_serial - 1] = 0;
+    s_prev_live = false;
+    s_ref_pending = true;
+    s_status.recovery = (wf_recover_t){ .state = "waiting_sweep",
+        .from_s = s_ref_choice == WF_REF_USE_FILE ? s_ref_hdr.prev_time : 0 };
     s_head = 0; s_count = 0;
     s_status.ring_count   = 0;
     s_status.total_rows   = 0;     // счётчик ТЕКУЩЕЙ сессии записи (с момента возобновления)
@@ -1787,7 +1937,6 @@ int spectrogram_start(void)
     if (!s_status.ready) return -1;
     // #AUD-DUP1 (замечание Codeaudit 1): новая сессия — опора прошлой загрузки/подготовки
     // к ребуту больше не годится (иначе авария до автосейва дала бы двойной счёт).
-    s_ref_pending = false;
     unlink(WF_REF_FILE);
 
     // #WF-1: остановить producer и дождаться дренажа consumer ДО сброса
@@ -1816,7 +1965,7 @@ int spectrogram_start(void)
     }
     if (s_seg_fp) {   // финализация не удалась 6 раз: закрыть без неё, иначе строки новой сессии попадут в файл прошлой
         ESP_LOGE(TAG, "start: previous segment abandoned (not finalized)");
-        aswf7_abort(&s_v7); s_seg_fp = NULL;
+        aswf8_abort(&s_v8); s_seg_fp = NULL;
         seg_reg_close_dropped(s_seg_cur, s_seg_rows);
         v6_seg_finalized(WF_FIN_NOT_FINALIZED);
         s_seg_cur = 0xFFFFFFFFu; s_seg_rows = 0;
@@ -1832,6 +1981,9 @@ int spectrogram_start(void)
     if (s_baseline) memcpy(s_baseline, s_snap->bins, WF_CHANNELS * sizeof(uint32_t));
     LOCK();
     memcpy(s_prev, s_snap->bins, WF_CHANNELS * sizeof(uint32_t));
+    s_ref_pending       = false;
+    s_prev_live         = false;
+    s_status.recovery   = (wf_recover_t){0};
     s_prev_total        = s_snap->total_counts;
     s_prev_time         = s_snap->total_time_sec;   // #FW-5: база для дельты длительности
     s_prev_valid        = s_snap->valid && b0;   // #AUD-RST
@@ -2015,7 +2167,9 @@ void spectrogram_prepare_reboot(void)
         FSUNLOCK();
     }
 
-    if (was_rec) wf_ref_save(); /* #AUD-DUP1: опора последней строки — для первой строки следующей загрузки */
+    if (was_rec && fin_ok && !s_wf_busy && !s_ref_pending && s_prev_live &&
+        s_prev_gen == spectrum_reset_gen() && s_fs_flushed == s_status.total_rows)
+        wf_ref_save(); /* #AUD-DUP1: опора последней строки — для первой строки следующей загрузки */
 }
 /* #FW-65: leftover after a failed clear — rebuild registry/counters/next
  * WITHOUT unlinking (no walk mutation). (под s_fs_lock)
@@ -2108,7 +2262,7 @@ int spectrogram_clear(void)
     UNLOCK();
     spectrogram_clear_begin_pending();
 
-    if (s_seg_fp) { aswf7_abort(&s_v7); s_seg_fp = NULL; }
+    if (s_seg_fp) { aswf8_abort(&s_v8); s_seg_fp = NULL; }
     s_seg_cur    = 0xFFFFFFFFu;
     s_seg_zombie = 0xFFFFFFFFu;
     s_seg_rows = 0;
@@ -2531,8 +2685,11 @@ int spectrogram_seg_delete_async(uint32_t idx)
 // v3: дозовый коэффициент µSv/h per cps. Сохраняется в NVS как IEEE-754 bits.
 void spectrogram_set_dose_k(float k)
 {
+    if (!s_dose_lock) return;
+    xSemaphoreTake(s_dose_lock,portMAX_DELAY);
     s_dose_k = k;
     s_dose_gen += 2;   // #DOSE-A: чётность поколения не меняется; монитор сбросит кольцо доз
+    dc_leave();
     nvs_handle_t h;
     if (nvs_open(WF_SETTINGS_NS, NVS_READWRITE, &h) != ESP_OK) return;
     uint32_t bits; memcpy(&bits, &k, 4);
@@ -2543,5 +2700,9 @@ void spectrogram_set_dose_k(float k)
 
 float spectrogram_get_dose_k(void)
 {
-    return s_dose_k;
+    if (!s_dose_lock) return 0.0f;
+    xSemaphoreTake(s_dose_lock,portMAX_DELAY);
+    float k=s_dose_k;
+    dc_leave();
+    return k;
 }

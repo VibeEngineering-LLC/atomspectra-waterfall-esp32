@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <time.h>
 #include "wf_v7_store.h"
+#include "wf_recover.h"
 #include "dose_api.h"       // #DOSE-A: spec_dose_t + прототипы живой МД
 
 // Водопад (спектрограмма): каждая строка — дельта накопительного спектра за
@@ -116,6 +117,7 @@ typedef struct {
     // ASWF v6 (/status): счётчики целостности; все, кроме rec_session, в RAM, Clear обнуляет
     uint32_t rec_session, rows_lost, seg_open_fail, fin_err, sat_rows, sat_lost,
              tail_lost, resync_no_row, seg_evicted_delivered, cleared_segs;
+    wf_recover_t recovery;  // first interval after automatic resume
 } wf_status_t;
 
 // ASWF v6: поля строки кольца для export (кроме самого спектра).
@@ -262,7 +264,7 @@ typedef struct {
     uint32_t g1;
     bool     finalized;
     bool     valid;
-    uint8_t  format;     //7 ASW7; older segments retain their original format
+    uint8_t  format;     //7 ASW7, 8 ASW8; older segments retain their original format
     uint8_t  clean;      // ASWF v6: WF6_CLEAN_* (0 null, 1 true, 2 false)
     uint8_t  fin_err;    // маска ошибок финализации (имеет смысл при clean != null)
     uint8_t  rid_ok;     // 1.2.45: record_id прочитан из шапки ASWF 7 (иначе в списке null)
@@ -292,11 +294,11 @@ void spectrogram_seg_unpin_read(uint32_t idx);
 void  spectrogram_set_dose_k(float k);
 float spectrogram_get_dose_k(void);
 
-// v3: кривая мощности дозы (LUT по каналам). Файл /storage/dose_curve.csv:
-// две колонки channel,dose_k (float). До 512 точек; интерполируется линейно.
-// При загруженной кривой dose_rate в строках = взвешенная сумма bins[i]*lut[i]/dur.
-// Scalar s_dose_k используется как fallback если кривая не загружена.
-void  spectrogram_load_dose_curve(void);  // (пере)загрузить с диска
+// channel,k_factor or dosecurve-v1. A valid energy file can wait for calibration.
+// All optional string outputs refer to immutable literals.
+bool spectrogram_validate_dose_curve(const char *path,int *n,const char **format);
+bool spectrogram_load_dose_curve(void);
+uint32_t spectrogram_dose_curve_status(int *n,const char **format,const char **state);
 int   spectrogram_get_dose_curve_n(void); // число точек (0 = кривая не загружена)
 // v3: вычислить мощность дозы строки (LUT если загружена, иначе scalar k, иначе NaN).
 float spectrogram_compute_dose_rate(const uint16_t *bins, uint32_t dur);

@@ -1,4 +1,5 @@
 #include "atomspectra.h"
+#include "sd14_trace.h"
 #include "shproto.h"
 #include "spectrogram.h"
 #include "esp_log.h"
@@ -13,6 +14,10 @@
 #include "esp_timer.h"       /* #FW-22: timestamp для last_* полей */
 #include "boot_config.h"     /* #59: boot_config_calib_always() */
 #include "acq_watch.h"       /* сторож набора после перезагрузки прибора */
+#include "sho_watch.h"
+#include "shotrace.h"
+#include "sho_diag.h"
+#include "ota_busy.h"
 #include "acq_intent.h"      /* намерение набора по текстовой команде */
 #include "calib_autoread.h"  /* #AWF-12: авто-считывание -cal перед -sta */
 #include "text_accum.h"      /* #AWF-12b F1: чистая логика накопителя s_text_accum */
@@ -21,8 +26,57 @@
 
 static const char *TAG = "usb_cdc";
 
-// #FW-22: state диагностики USB Host. Обновляется под mutex из hot-path (RX cb,
-// enum cb, open, TX). Getter копирует под тем же mutex.
+// Allocated before USB tasks start. Only one fixed-size event per critical
+// section. No CDC callbacks, heap allocation or formatting inside it.
+static shotrace_ring_t *s_trace;
+static portMUX_TYPE s_trace_mux = portMUX_INITIALIZER_UNLOCKED;
+static sho_diag_t s_sho_diag;
+static bool s_trace_online;
+
+static void trace_interrupt(bool disconnect)
+{
+    portENTER_CRITICAL(&s_trace_mux);
+    if (disconnect) s_trace_online = false;
+    sho_diag_interrupt(&s_sho_diag, (uint64_t)esp_timer_get_time());
+    portEXIT_CRITICAL(&s_trace_mux);
+}
+
+static void trace_event(shotrace_kind_t kind, uint32_t value)
+{
+    portENTER_CRITICAL(&s_trace_mux);
+    uint64_t now = (uint64_t)esp_timer_get_time();
+    if (s_trace) shotrace_push(s_trace, now, kind, value);
+    sho_diag_event(&s_sho_diag, kind, value, now);
+    if (!s_trace_online && kind == ST_AUTO_BEGIN) sho_diag_interrupt(&s_sho_diag, now);
+    portEXIT_CRITICAL(&s_trace_mux);
+}
+
+static bool trace_read_one(uint64_t seq, shotrace_event_t *e)
+{
+    portENTER_CRITICAL(&s_trace_mux);
+    bool ok = shotrace_read(s_trace, seq, e);
+    portEXIT_CRITICAL(&s_trace_mux);
+    return ok;
+}
+
+size_t usb_host_cdc_sho_trace(uint64_t since, char *buf, size_t cap)
+{
+    if (!s_trace) return 0;
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        portENTER_CRITICAL(&s_trace_mux);
+        uint64_t latest = s_trace->latest;
+        uint64_t now = (uint64_t)esp_timer_get_time();
+        portEXIT_CRITICAL(&s_trace_mux);
+        size_t len = shotrace_format(since, latest, now, trace_read_one, buf, cap);
+        if (len) return len;
+    }
+    return 0;
+}
+
+// RX fields are protected by s_rx_diag_mux. All other fields use DIAG_LOCK.
+// Readers taking both always take DIAG_LOCK first. Never take a semaphore,
+// log or parse payload while holding the RX spinlock.
+static portMUX_TYPE s_rx_diag_mux = portMUX_INITIALIZER_UNLOCKED;
 static usb_diag_snapshot_t s_diag;
 static SemaphoreHandle_t s_diag_mutex = NULL;
 #define DIAG_LOCK()   do { if (s_diag_mutex) xSemaphoreTake(s_diag_mutex, portMAX_DELAY); } while (0)
@@ -44,6 +98,10 @@ static uint32_t s_calib_autoread_last_ms;
 
 static cdc_acm_dev_hdl_t s_cdc_dev = NULL;
 static SemaphoreHandle_t s_tx_mutex = NULL;
+static sho_watch_t s_sho;                 // DIAG_LOCK
+static sho_test_t s_sho_test;             // DIAG_LOCK
+static bool s_sho_inflight;
+static cdc_acm_dev_hdl_t s_pending_close; // owned only by usb_conn
 
 // #FW-51: silent CDC stall recovery
 #define CDC_FAULT_NONE         0
@@ -89,14 +147,20 @@ static shproto_struct s_rx_packet;
 static StreamBufferHandle_t s_rx_ring = NULL;
 static StaticStreamBuffer_t s_rx_ring_struct;
 static uint8_t *s_rx_ring_storage = NULL;
-static volatile uint32_t s_rx_ring_drops = 0;  // payload-байт потеряно при переполнении кольца
+static uint32_t s_rx_ring_drops = 0;  // payload-байт потеряно при переполнении кольца
 
 static uint8_t s_tx_buf[256];
 static shproto_struct s_tx_packet;
 
 static usb_raw_rx_cb_t s_raw_rx_cb = NULL;
-static int s_rx_cb_count = 0;
-static volatile uint32_t s_usb_rx_err = 0;  // #TCP-4: FTDI line-status RX errors (OE/PE/FE/FIFO)
+static uint32_t s_rx_cb_count = 0;
+static uint32_t rx_timestamp_ms(void)
+{
+    portENTER_CRITICAL(&s_rx_diag_mux);
+    uint32_t ts = s_diag.rx_last_ts_ms;
+    portEXIT_CRITICAL(&s_rx_diag_mux);
+    return ts;
+}
 
 static char s_text_accum[4096];
 static int  s_text_accum_len = 0;
@@ -173,6 +237,15 @@ static void usb_host_cdc_apply_text_accum_result(text_accum_result_t tar)
 
 static void handle_rx_packet(void)
 {
+    // Observe the first validated block / answer before DIAG_LOCK can delay
+    // it across a concurrent TX. The trace lock serializes RX and TX events.
+    uint32_t off = 0, bins = 0;
+    bool hist = s_rx_packet.cmd == CMD_HISTOGRAM &&
+                shotrace_hist(s_rx_packet.data, s_rx_packet.len, SPECTRUM_CHANNELS, &off, &bins);
+    if (hist && !off) trace_event(ST_HIST_START, bins);
+    if (s_rx_packet.cmd == CMD_TEXT)
+        trace_event(shotrace_collecting(s_rx_packet.data, s_rx_packet.len) ?
+                    ST_COLLECTING : ST_OTHER, s_rx_packet.len);
     // #FW-22: счётчик пакетов по типу
     DIAG_LOCK();
     // #FW-43: любой дошедший сюда пакет уже прошёл CRC → прибор жив и отвечает.
@@ -186,9 +259,29 @@ static void handle_rx_packet(void)
     }
     DIAG_UNLOCK();
     switch (s_rx_packet.cmd) {
-    case CMD_HISTOGRAM:
+    case CMD_HISTOGRAM: {
+        uint32_t before = 0;
+        bool last = hist && off + bins == SPECTRUM_CHANNELS;
+        if (last) {
+            trace_event(ST_HIST_LAST, off);
+            // This worker is the sole writer of the full-sweep count.
+            spectrum_get_hist_stats(&before, NULL);
+        }
         spectrum_process_histogram_chunk(s_rx_packet.data, s_rx_packet.len);
+        if (last) {
+            uint32_t after;
+            spectrum_get_hist_stats(&after, NULL);
+            if (after != before) trace_event(ST_COMMIT, after);
+            else {
+                portENTER_CRITICAL(&s_trace_mux);
+                sho_diag_expire(&s_sho_diag, (uint64_t)esp_timer_get_time());
+                if (s_sho_diag.state == SHO_WATCHING && s_sho_diag.hist)
+                    s_sho_diag.state = SHO_MISSED;
+                portEXIT_CRITICAL(&s_trace_mux);
+            }
+        }
         break;
+    }
     case CMD_TEXT:
         if (s_rx_packet.len > 0) {
             s_rx_packet.data[s_rx_packet.len] = '\0';
@@ -212,9 +305,12 @@ static void handle_rx_packet(void)
             s_text_flush_armed = (s_text_accum_len > 0);   // У1: что-то осталось — разобрать после тишины
         }
         break;
-    case CMD_STAT:
+    case CMD_STAT: {
+        uint32_t seconds;
+        if (shotrace_stat(s_rx_packet.data, s_rx_packet.len, &seconds)) trace_event(ST_STAT, seconds);
         spectrum_process_stat_packet(s_rx_packet.data, s_rx_packet.len);
         break;
+    }
     case CMD_OSCILLOSCOPE:
         break;
     default:
@@ -273,35 +369,26 @@ static void usb_rx_worker(void *arg)
 }
 
 static bool handle_rx(const uint8_t *data, size_t data_len, void *arg) {
-    ++s_rx_cb_count;
-    // #FW-22: снимок первых 16 байт + счётчики
-    uint32_t now = diag_now_ms();
-    char h[48]; size_t p=0, show = data_len<16?data_len:16;
-    for (size_t i=0;i<show;i++) p+=snprintf(h+p,sizeof(h)-p,"%02x ",data[i]);
-    DIAG_LOCK();
-    s_diag.rx_cb_count = s_rx_cb_count;
-    s_diag.rx_bytes += (uint32_t)data_len;
-    s_diag.rx_last_ts_ms = now;
-    s_diag.rx_last_len = (uint32_t)data_len;
-    strncpy(s_diag.rx_last_first16_hex, h, sizeof(s_diag.rx_last_first16_hex)-1);
-    s_diag.rx_last_first16_hex[sizeof(s_diag.rx_last_first16_hex)-1] = '\0';
-    s_diag.drv_task_alive_ts_ms = now;
-    DIAG_UNLOCK();
-    if (s_rx_cb_count <= 10) {
-        ESP_LOGI(TAG,"RX#%d len=%u: %s",s_rx_cb_count,(unsigned)data_len,h);
-    }
+    // Only the CDC driver task updates these. Publish once per callback.
+    static usb_sd14_diag_t rx;
+    static uint64_t prev_full_us;
+    uint64_t start = esp_timer_get_time();
+    uint32_t phase = sd14_flash_phase();
+    uint32_t flagged = 0, dropped = 0;
+    uint32_t cb_count = __atomic_add_fetch(&s_rx_cb_count, 1u, __ATOMIC_RELAXED);
+    uint32_t gap = usb_sd14_gap(&rx, cb_count == 1 ? 0 : prev_full_us, start, data_len);
+    prev_full_us = data_len == USB_SD14_IN_BYTES ? start : 0;
     // #BRIDGE-1: data_cb — МИНИМУМ. Де-FTDI (снять 2 status-байта с каждого 64-байтного
     // USB-пакета — привязка к границам USB-кадра видна только здесь), проверить
     // line-status, сложить payload в RX-кольцо без блокировки. Разбор — в usb_rx_worker.
     for (size_t off=0; off<data_len; ) {
-        size_t ch=data_len-off; if(ch>64)ch=64; if(ch<=2)break;
-        if (data[off+1] & 0x8E) {
-            s_usb_rx_err++;  // #TCP-4: FTDI line-status byte = OE|PE|FE|FIFO
-            DIAG_LOCK(); s_diag.line_status_errors = s_usb_rx_err; DIAG_UNLOCK();
-        }
+        size_t ch=data_len-off; if(ch>64)ch=64; if(ch<2)break;
+        if (usb_sd14_status(&rx, data[off+1], ch==2, start, phase, gap))
+            flagged++;
+        if (ch==2) break;
         if (s_rx_ring) {
             size_t put = xStreamBufferSend(s_rx_ring, data+off+2, ch-2, 0);  // 0 = не блокировать
-            if (put < ch-2) s_rx_ring_drops += (uint32_t)((ch-2) - put);      // кольцо переполнено
+            if (put < ch-2) dropped += (uint32_t)((ch-2) - put);      // кольцо переполнено
         } else {
             // фоллбэк: кольцо не выделилось — старый синхронный путь прямо в data_cb
             if(s_raw_rx_cb) s_raw_rx_cb(data+off+2,ch-2);
@@ -309,6 +396,23 @@ static bool handle_rx(const uint8_t *data, size_t data_len, void *arg) {
         }
         off+=ch;
     }
+    // The single CDC task publishes every completed callback, including
+    // status-only transfers. A reader can never observe a torn RX snapshot.
+    uint32_t now_ms = (uint32_t)(start / 1000);
+    portENTER_CRITICAL(&s_rx_diag_mux);
+    s_diag.rx_cb_count = cb_count;
+    s_diag.rx_bytes += (uint32_t)data_len;
+    s_diag.rx_last_ts_ms = now_ms;
+    s_diag.rx_last_len = (uint32_t)data_len;
+    // Raw until copied by usb_host_cdc_diag_snapshot().
+    if (data_len) memcpy(s_diag.rx_last_first16_hex, data, data_len < 16 ? data_len : 16);
+    s_diag.drv_task_alive_ts_ms = s_diag.rx_last_ts_ms;
+    s_diag.line_status_errors += flagged;
+    s_rx_ring_drops += dropped;
+    rx.rx_cb_last_us = (uint32_t)(esp_timer_get_time() - start);
+    if (rx.rx_cb_last_us > rx.rx_cb_max_us) rx.rx_cb_max_us = rx.rx_cb_last_us;
+    s_diag.rx14 = rx;
+    portEXIT_CRITICAL(&s_rx_diag_mux);
     return true;
 }
 
@@ -337,10 +441,21 @@ static void cdc_wait_rx_path_reset(void)
 static void cdc_teardown(uint8_t reason)
 {
     cdc_acm_dev_hdl_t h;
+    // Only usb_conn tears down. Events request it without waiting for an OUT.
+    if (!s_tx_mutex || xSemaphoreTake(s_tx_mutex,pdMS_TO_TICKS(1500))!=pdTRUE) {
+        __atomic_store_n(&s_teardown_req,reason,__ATOMIC_RELEASE);
+        return;
+    }
     DIAG_LOCK();
     h = s_cdc_dev;
     s_cdc_dev = NULL;
     s_diag.cdc_open = false;
+    trace_interrupt(true);
+    sho_test_end(&s_sho_test, diag_now_ms());
+    s_sho_test.streak = 0;
+    s_sho_test.latest = 0;
+    s_sho.active = false;
+    s_diag.sho_last_commit_ms = 0;
     if (h) {
         if (reason == CDC_FAULT_ERROR) s_diag.cdc_error_count++;
         if (reason == CDC_FAULT_RX_WATCHDOG) s_diag.rx_watchdog_trips++;
@@ -359,10 +474,12 @@ static void cdc_teardown(uint8_t reason)
     if (h) {
         esp_err_t cerr = cdc_acm_host_close(h);
         if (cerr != ESP_OK) {
+            s_pending_close=h;
             ESP_LOGW(TAG, "cdc_acm_host_close: %s (reason=%u)", esp_err_to_name(cerr), (unsigned)reason);
         }
     }
 
+    xSemaphoreGive(s_tx_mutex);
     cdc_reset_rx_path();
 
     static const char *const names[] = {
@@ -379,11 +496,11 @@ static void handle_event(const cdc_acm_host_dev_event_data_t *event, void *user_
     case CDC_ACM_HOST_ERROR:
         // #FW-51: previously log-only → silent stall with false-green connected.
         ESP_LOGE(TAG, "CDC error — tearing down for reconnect");
-        cdc_teardown(CDC_FAULT_ERROR);
+        __atomic_store_n(&s_teardown_req, CDC_FAULT_ERROR, __ATOMIC_RELEASE);
         break;
     case CDC_ACM_HOST_DEVICE_DISCONNECTED:
         ESP_LOGW(TAG, "Device disconnected");
-        cdc_teardown(CDC_FAULT_DISCONNECT);
+        __atomic_store_n(&s_teardown_req, CDC_FAULT_DISCONNECT, __ATOMIC_RELEASE);
         break;
     default:
         break;
@@ -423,14 +540,19 @@ static void usb_host_lib_task(void *arg)
     }
 }
 
+#include "in21.h"
 static void try_open_device(void)
 {
-    if (s_cdc_dev) return;
+    if (s_cdc_dev || !s_tx_mutex) return;
+    if(s_pending_close) {
+        if(cdc_acm_host_close(s_pending_close)!=ESP_OK) return;
+        s_pending_close=NULL;
+    }
 
     const cdc_acm_host_device_config_t dev_config = {
         .connection_timeout_ms = 5000,
         .out_buffer_size = 1024,
-        .in_buffer_size = 1024,        /* #TCP-5: откат до 1024 — 36КБ → ESP_ERR_NO_MEM (DMA largest_block=31744). Тест на native Linux отложен до починки железа */
+        .in_buffer_size = USB_SD14_IN_BYTES,        /* #TCP-5: откат до 1024 — 36КБ → ESP_ERR_NO_MEM (DMA largest_block=31744). Тест на native Linux отложен до починки железа */
         .event_cb = handle_event,
         .data_cb = handle_rx,
         .user_arg = NULL,
@@ -465,11 +587,17 @@ static void try_open_device(void)
     s_diag.open_attempts    = (uint32_t)s_attempt;
     DIAG_UNLOCK();
 
+    // The driver may deliver the first callback during open.
+    in21_ready(0);
+    __atomic_store_n(&s_rx_cb_count, 0u, __ATOMIC_RELAXED);
     esp_err_t err = cdc_acm_host_open_vendor_specific(ANALYZER_VID, ANALYZER_PID, 0, &dev_config, &s_cdc_dev);
     DIAG_LOCK();
     s_diag.last_open_errno = (int32_t)err;
     s_diag.last_open_ts_ms = diag_now_ms();
     s_diag.cdc_open = (err == ESP_OK);
+    portENTER_CRITICAL(&s_trace_mux);
+    s_trace_online = s_diag.cdc_open && s_cdc_dev != NULL;
+    portEXIT_CRITICAL(&s_trace_mux);
     DIAG_UNLOCK();
     if (err != ESP_OK) {
         if (s_attempt <= 3 || (s_attempt % 15) == 0) {
@@ -494,10 +622,18 @@ static void try_open_device(void)
     fe = cdc_acm_host_send_custom_request(s_cdc_dev,FTDI_REQTYPE_OUT,FTDI_SIO_SET_MODEM_CTRL,0x0303,0,0,NULL); if (fe==ESP_OK) ftdi_mask |= 0x10; else flast = fe;
     fe = cdc_acm_host_send_custom_request(s_cdc_dev,FTDI_REQTYPE_OUT,FTDI_SIO_RESET,1,0,0,NULL);        if (fe==ESP_OK) ftdi_mask |= 0x20; else flast = fe;
     fe = cdc_acm_host_send_custom_request(s_cdc_dev,FTDI_REQTYPE_OUT,FTDI_SIO_RESET,2,0,0,NULL);        if (fe==ESP_OK) ftdi_mask |= 0x40; else flast = fe;
-    DIAG_LOCK(); s_diag.ftdi_step_ok_mask = ftdi_mask; s_diag.ftdi_last_errno = (int32_t)flast; DIAG_UNLOCK();
+    in21_ready(ftdi_mask==0x7f);
+    uint32_t initial_commits;
+    spectrum_get_sweep_stats(&initial_commits, NULL);
+    DIAG_LOCK();
+    s_diag.ftdi_step_ok_mask = ftdi_mask;
+    s_diag.ftdi_last_errno = (int32_t)flast;
+    s_sho.commits = initial_commits;
+    s_sho_test.real = initial_commits;
+    s_sho.active = false;
+    DIAG_UNLOCK();
     ESP_LOGI(TAG, "FTDI configured baud=%u 8N1", ANALYZER_BAUD);
     ESP_LOGI(TAG, "Analyzer connected (VID=%04x PID=%04x)", ANALYZER_VID, ANALYZER_PID);
-    s_rx_cb_count = 0;
     // #FW-43 hotplug: purge any mid-frame RX state from the previous session before
     // we talk to the instrument again.
     cdc_reset_rx_path();
@@ -505,6 +641,7 @@ static void try_open_device(void)
     // Give FTDI + MCU UART more settle time after USB re-enum (100 ms was tight on replug).
     vTaskDelay(pdMS_TO_TICKS(300));
 
+    if (__atomic_load_n(&s_teardown_req,__ATOMIC_ACQUIRE)) return;
     // -inf on open; on reconnect retry a few times — otherwise dead banner sticks while
     // FTDI keep-alive alone keeps is_connected/spectrometer_dead armed.
     bool will_be_first = !s_boot_once_done;
@@ -526,6 +663,7 @@ static void try_open_device(void)
         while (*cmd) shproto_packet_add_data(&s_tx_packet, *cmd++);
         shproto_packet_add_data(&s_tx_packet, '\0');
         shproto_packet_complete(&s_tx_packet);
+        trace_interrupt(false);
         esp_err_t txerr = cdc_acm_host_data_tx_blocking(s_cdc_dev, s_tx_packet.data, s_tx_packet.len, 1000);
         DIAG_LOCK();
         s_diag.tx_packets++; s_diag.tx_bytes += s_tx_packet.len;
@@ -644,6 +782,89 @@ void usb_host_cdc_request_rst(void)
     portEXIT_CRITICAL(&s_rst_mux);
 }
 
+// Caller owns DIAG_LOCK. Never take the OTA or spectrum locks inside it.
+static bool sho_ready_locked(void)
+{
+    return s_cdc_dev && s_diag.cdc_open && s_diag.ftdi_step_ok_mask == 0x7f &&
+           !s_rst_pending && !__atomic_load_n(&s_teardown_req, __ATOMIC_ACQUIRE);
+}
+
+bool usb_host_cdc_sho_test_start(uint32_t *started_ms, uint32_t *duration_ms)
+{
+    if (!s_tx_mutex || !started_ms || !duration_ms || ota_busy_is_busy() ||
+        !usb_host_cdc_is_connected() || tcp_bridge_client_connected()) return false;
+    uint32_t commits;
+    spectrum_get_sweep_stats(&commits, NULL);
+    uint32_t gen = spectrum_reset_gen();
+    if (spectrum_reset_still_undelivered(gen) || xSemaphoreTake(s_tx_mutex, 0) != pdTRUE)
+        return false;
+    DIAG_LOCK();
+    uint32_t now = diag_now_ms();
+    bool ok = sho_test_start(&s_sho_test, &s_sho, now, gen, commits, s_diag.acq_intent,
+                             sho_ready_locked() && !s_sho_inflight &&
+                             now - s_diag.last_tx_ts_ms >= SHO_QUIET_MS);
+    DIAG_UNLOCK();
+    xSemaphoreGive(s_tx_mutex);
+    if (ok) { *started_ms = now; *duration_ms = SHO_TEST_MS; }
+    return ok;
+}
+
+static void sho_tick(void)
+{
+    if (!s_cdc_dev || !s_tx_mutex) return;
+    uint32_t commits;
+    spectrum_get_sweep_stats(&commits, NULL);
+    uint32_t gen = spectrum_reset_gen();
+    bool ready = usb_host_cdc_is_connected() && !tcp_bridge_client_connected() &&
+                 !ota_busy_is_busy() && !spectrum_reset_still_undelivered(gen);
+    // Nonblocking: normal commands (including -inf and -rst) always go first.
+    if (xSemaphoreTake(s_tx_mutex, 0) != pdTRUE) return;
+    DIAG_LOCK();
+    uint32_t now = diag_now_ms();
+    cdc_acm_dev_hdl_t h = s_cdc_dev;
+    ready = ready && sho_ready_locked();
+    uint32_t visible = h ? sho_test_observe(&s_sho_test, &s_sho, now, commits, gen,
+                                            s_diag.acq_intent, ready) : commits;
+    uint32_t observed_ms = 0;
+    bool due = h && sho_poll(&s_sho, now, visible, gen, s_diag.acq_intent,
+                             ready, s_diag.last_tx_ts_ms, &observed_ms);
+    s_diag.sho_last_commit_ms = s_sho_test.latest;
+    bool test_tx = due && s_sho_test.active;
+    if (due) {
+        s_sho_inflight = true;
+        sho_requested(&s_sho, now);
+        s_diag.sho_last_ts_ms = now;
+        s_diag.sho_last_gap_ms = now - s_sho.since;
+    }
+    DIAG_UNLOCK();
+    if (!due) {
+        xSemaphoreGive(s_tx_mutex);
+        return;
+    }
+    static const char cmd[] = "-sho";
+    shproto_init(&s_tx_packet, s_tx_buf, sizeof(s_tx_buf));
+    shproto_packet_start(&s_tx_packet, CMD_TEXT);
+    for (size_t i = 0; i < sizeof(cmd); ++i) shproto_packet_add_data(&s_tx_packet, cmd[i]);
+    shproto_packet_complete(&s_tx_packet);
+    uint32_t seq = cmdlog_glue_record(cmdlog_glue_src_from_task(), cmd, sizeof(cmd)-1, 1);
+    trace_event(ST_AUTO_BEGIN, 0);
+    esp_err_t err = cdc_acm_host_data_tx_blocking(h, s_tx_packet.data, s_tx_packet.len, 1000);
+    trace_event(ST_AUTO_END, (uint32_t)err);
+    DIAG_LOCK();
+    s_diag.tx_packets++;
+    s_diag.tx_bytes += s_tx_packet.len;
+    s_diag.last_tx_ts_ms = diag_now_ms();
+    s_diag.last_tx_errno = (int32_t)err;
+    memcpy(s_diag.last_tx_cmd, cmd, sizeof(cmd));
+    if (test_tx && err == ESP_OK) s_sho_test.sent = now;
+    if (err == ESP_OK) s_diag.sho_auto_count++;
+    else s_diag.sho_auto_errors++;
+    s_sho_inflight = false;
+    DIAG_UNLOCK();
+    xSemaphoreGive(s_tx_mutex);
+    cmdlog_glue_result(seq, err == ESP_OK, err == ESP_OK ? 0 : -1);
+}
+
 static void usb_connect_task(void *arg)
 {
     (void)arg;
@@ -665,9 +886,9 @@ static void usb_connect_task(void *arg)
             DIAG_LOCK();
             s_diag.bus_devs_now = (uint8_t)num_devs;
             s_diag.conn_task_alive_ts_ms = diag_now_ms();
-            uint32_t now = diag_now_ms();
             uint32_t open_ts = s_diag.last_open_ts_ms;
-            uint32_t rx_ts = s_diag.rx_last_ts_ms;
+            uint32_t rx_ts = rx_timestamp_ms();
+            uint32_t now = diag_now_ms();
             DIAG_UNLOCK();
 
             uint32_t open_age = now - open_ts;
@@ -704,19 +925,32 @@ static void usb_connect_task(void *arg)
             }
         }
 
-        if (s_cdc_dev && spectrum_t1_refresh_due(diag_now_ms())) {
+        DIAG_LOCK();
+        bool sho_quiet = s_sho.cooling && diag_now_ms() - s_sho.last_request < SHO_QUIET_MS;
+        DIAG_UNLOCK();
+        if (s_cdc_dev && !sho_quiet && spectrum_t1_refresh_due(diag_now_ms())) {
             if (usb_host_send_text_command("-inf") == 0)
                 spectrum_t1_mark_refresh_sent();
         }
 
         if (s_cdc_dev && s_rst_pending) rst_pending_dispatch();   // F-06: досылка и на живом соединении, не только при коннекте
         try_open_device();
-        vTaskDelay(pdMS_TO_TICKS(2000));
+        // Keep the original two-second housekeeping cadence. Check complete
+        // sweeps more often so a single commit cannot hide a later long gap.
+        TickType_t begin = xTaskGetTickCount();
+        for (unsigned i = 0; i < 20; ++i) {
+            if (__atomic_load_n(&s_teardown_req,__ATOMIC_ACQUIRE)) break;
+            sho_tick();
+            TickType_t elapsed = xTaskGetTickCount() - begin;
+            TickType_t next = pdMS_TO_TICKS((i + 1) * 100);
+            if (elapsed < next) vTaskDelay(next - elapsed);
+        }
     }
 }
 
 void usb_host_cdc_init(void)
 {
+    s_trace = heap_caps_calloc(1, sizeof(*s_trace), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     shproto_init(&s_rx_packet, s_rx_buf, sizeof(s_rx_buf));
     shproto_init(&s_tx_packet, s_tx_buf, sizeof(s_tx_buf));
     s_tx_mutex = xSemaphoreCreateMutex();
@@ -790,7 +1024,7 @@ bool usb_host_cdc_is_connected(void)
     if (!s_cdc_dev) return false;
     DIAG_LOCK();
     uint32_t open_ts = s_diag.last_open_ts_ms;
-    uint32_t rx_ts = s_diag.rx_last_ts_ms;
+    uint32_t rx_ts = rx_timestamp_ms();
     DIAG_UNLOCK();
     uint32_t now = diag_now_ms();
     uint32_t open_age = now - open_ts;
@@ -799,11 +1033,15 @@ bool usb_host_cdc_is_connected(void)
     return (now - rx_ts) < CDC_RX_STALE_MS;
 }
 
-int usb_host_cdc_send(const uint8_t *data, size_t len)
+static int cdc_send_packet(const uint8_t *data, size_t len, bool manual_sho)
 {
     if (!s_cdc_dev) return -1;
     if (xSemaphoreTake(s_tx_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return -1;
+    if (!s_cdc_dev) { xSemaphoreGive(s_tx_mutex); return -1; }
+    if (manual_sho) trace_event(ST_MANUAL_BEGIN, 0);
+    else trace_interrupt(false);  // another command can also elicit "-ok collecting"
     esp_err_t err = cdc_acm_host_data_tx_blocking(s_cdc_dev, data, len, 1000);
+    if (manual_sho) trace_event(ST_MANUAL_END, (uint32_t)err);
     DIAG_LOCK();
     s_diag.tx_packets++;
     s_diag.tx_bytes += (uint32_t)len;
@@ -820,10 +1058,17 @@ int usb_host_cdc_send(const uint8_t *data, size_t len)
     return (err == ESP_OK) ? 0 : -1;
 }
 
+int usb_host_cdc_send(const uint8_t *data, size_t len)
+{
+    return cdc_send_packet(data, len, false);
+}
+
 void usb_host_cdc_acq_intent_external(void)
 {
     DIAG_LOCK();
     s_diag.acq_intent = ACQ_INTENT_UNKNOWN;
+    sho_test_end(&s_sho_test, diag_now_ms());
+    s_sho.active = false;
     DIAG_UNLOCK();
 }
 
@@ -845,7 +1090,10 @@ void usb_host_cdc_set_raw_rx_cb(usb_raw_rx_cb_t cb)
 
 uint32_t usb_host_cdc_rx_errors(void)
 {
-    return s_usb_rx_err;
+    portENTER_CRITICAL(&s_rx_diag_mux);
+    uint32_t count = s_diag.line_status_errors;
+    portEXIT_CRITICAL(&s_rx_diag_mux);
+    return count;
 }
 
 // #BRIDGE-1: payload-байт потеряно при переполнении RX-кольца (data_cb → ring).
@@ -853,18 +1101,41 @@ uint32_t usb_host_cdc_rx_errors(void)
 // индикатор здоровья буфера под TCP-нагрузкой (валидация Андрея).
 uint32_t usb_host_cdc_rx_ring_drops(void)
 {
-    return s_rx_ring_drops;
+    portENTER_CRITICAL(&s_rx_diag_mux);
+    uint32_t count = s_rx_ring_drops;
+    portEXIT_CRITICAL(&s_rx_diag_mux);
+    return count;
 }
 
-// #FW-22: снапшот всей USB-Host диагностики под тем же mutex, что и hot-path писатели.
+// #FW-22: единый снимок под обоими замками, форматирование после их освобождения.
 // uptime_ms проставляется в момент чтения (в s_diag не хранится) — по нему клиент судит
 // «свежесть» last_*_ts_ms относительно now. Используется endpoint /api/usb-diag (#FW-43).
 void usb_host_cdc_diag_snapshot(usb_diag_snapshot_t *out)
 {
     if (!out) return;
     DIAG_LOCK();
+    portENTER_CRITICAL(&s_rx_diag_mux);
     *out = s_diag;
+    portEXIT_CRITICAL(&s_rx_diag_mux);
+    portENTER_CRITICAL(&s_trace_mux);
+    sho_diag_t obs = sho_diag_snapshot(s_sho_diag, (uint64_t)esp_timer_get_time());
+    portEXIT_CRITICAL(&s_trace_mux);
+    out->sho_auto_tx_us = obs.tx;
+    out->sho_auto_ack_us = obs.ack;
+    out->sho_auto_hist_us = obs.hist;
+    out->sho_auto_commit_us = obs.commit;
+    out->sho_auto_state = sho_diag_name(obs.state);
+    sho_test_t test = s_sho_test;
+    uint32_t now = diag_now_ms();
+    if (test.active && now - test.started >= SHO_TEST_MS) sho_test_end(&test, now);
+    out->sho_test_started_ms = test.started;
+    out->sho_test_finished_ms = test.finished;
+    out->sho_test_hidden_commits = test.hidden;
+    out->sho_test_sent_ms = test.sent;
+    out->sho_test_active = test.active;
+    out->sho_test_cancelled = test.cancelled;
     DIAG_UNLOCK();
+    usb_sd14_hex(out->rx_last_first16_hex, out->rx_last_len);
     out->uptime_ms = diag_now_ms();
 }
 
@@ -902,8 +1173,9 @@ bool usb_host_cdc_spectrometer_dead(void)
 {
     if (!usb_host_cdc_is_connected()) return false;   // offline / reconnecting → not «мёртвый»
     DIAG_LOCK();
+    uint32_t rx_ts    = rx_timestamp_ms();
     uint32_t now      = diag_now_ms();
-    uint32_t rx_age   = now - s_diag.rx_last_ts_ms;
+    uint32_t rx_age   = now - rx_ts;
     uint32_t open_age = now - s_diag.last_open_ts_ms;
     bool silent_since_open = (s_diag.last_shproto_ts_ms < s_diag.last_open_ts_ms);
     DIAG_UNLOCK();
@@ -968,6 +1240,14 @@ void usb_host_cdc_devlog_json(uint32_t since, char *out, size_t outsz)
 // usb_host_send_text_command (после гейта) и авто-запросом "-cal", чтобы не
 // рекурсировать в собственный гейт. Тело — прежний usb_host_send_text_command
 // один-в-один (TX SHPROTO-пакета + diag/acq_intent/device_reset учёт).
+static int send_text_packet(const char *cmd0, shproto_struct pkt)
+{
+    if (!strcmp(cmd0, "-sho")) return cdc_send_packet(pkt.data, pkt.len, true);
+    if (cmd_is_device_reset(cmd0)) (void)spectrogram_flush_tail(1200);   // #RST-TAIL
+    int rc = usb_host_cdc_send(pkt.data, pkt.len);
+    return rc;
+}
+
 static int send_text_command_raw(const char *cmd)
 {
     const char *cmd0 = cmd;  // #FW-43: do not advance cmd before strncpy label
@@ -984,14 +1264,17 @@ static int send_text_command_raw(const char *cmd)
     shproto_packet_add_data(&pkt, '\0');
     shproto_packet_complete(&pkt);
     uint32_t cl_seq = cmdlog_glue_record(cmdlog_glue_src_from_task(), cmd, in_len, 1);   // t1: кадр всегда кончается \0
-    if (cmd_is_device_reset(cmd0)) (void)spectrogram_flush_tail(1200);   // #RST-TAIL: хвост строкой водопада, ДО -rst
-    int rc = usb_host_cdc_send(pkt.data, pkt.len);
+    int rc = send_text_packet(cmd0, pkt);
     cmdlog_glue_result(cl_seq, rc == 0, rc);
     if (rc == 0) {
         DIAG_LOCK();
         strncpy(s_diag.last_tx_cmd, cmd0, sizeof(s_diag.last_tx_cmd) - 1);
         s_diag.last_tx_cmd[sizeof(s_diag.last_tx_cmd) - 1] = '\0';
         s_diag.acq_intent = acq_intent_for_cmd(cmd0, s_diag.acq_intent);
+        if (s_diag.acq_intent != ACQ_INTENT_RUN || cmd_is_acq_start(cmd0) ||
+            cmd_is_device_reset(cmd0)) s_sho.active = false;
+        if (!s_sho.active || !strcmp(cmd0, "-sho")) sho_test_end(&s_sho_test, diag_now_ms());
+        if (!strcmp(cmd0, "-sho")) sho_requested(&s_sho, diag_now_ms());
         DIAG_UNLOCK();
         // P1-a (ревью 97b71d0..6426bb8): «-rst» ЛЮБЫМ путём (свои команды,
         // /api/command через handle_command→сюда, TCP-мост — свой хук ниже)

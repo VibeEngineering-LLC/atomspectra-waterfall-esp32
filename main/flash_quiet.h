@@ -19,6 +19,7 @@
 #endif
 
 void flash_quiet_init(void);
+bool flash_quiet_try_slice(TickType_t ticks);
 
 /** Call on every successful full-sweep hist commit (end of USB burst). */
 void flash_quiet_note_commit(void);

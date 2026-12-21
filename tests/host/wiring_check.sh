@@ -67,9 +67,11 @@ nr=$(awk -F= '/^N=/{s+=$2} END{print s+0}' <<<"$f01"); bad=$(grep -v '^N=' <<<"$
 need spectrogram.c 1 'if (s_fs_lock && xSemaphoreTake(s_fs_lock, pdMS_TO_TICKS(i ? 1000 : 5000)) != pdTRUE) {'
 need spectrogram.c 1 'if (!fin_ok) ESP_LOGE(TAG, "prepare_reboot: open segment NOT finalized");'
 # #AUD-DUP1: опора последней строки сохраняется при штатной перезагрузке, restore подставляет её или делает resync
-need spectrogram.c 1 'if (was_rec) wf_ref_save();'
-need spectrogram.c 1 'if (s_ref_pending) {'
-need spectrogram.c 1 'memcpy(s_prev, wf_ref_first_prev(s_ref_choice, s_ref_bins, s_wf_snap->bins),'
+need spectrogram.c 1 'if (was_rec && fin_ok && !s_wf_busy && !s_ref_pending && s_prev_live &&'
+need spectrogram.c 1 's_prev_gen == spectrum_reset_gen() && s_fs_flushed == s_status.total_rows)'
+need spectrogram.c 1 '        wf_ref_save();'
+need spectrogram.c 2 'if (s_ref_pending) {'
+need spectrogram.c 1 'memcpy(s_prev, s_ref_bins, WF_CHANNELS * sizeof(uint32_t));'
 need spectrogram.c 1 's_row[i]  = wf_row_delta_sat(s_wf_snap->bins[i], s_prev[i], reset, &sat_ch, &sat_lost);'
 # ASWF v6 этап 1: прошивка обязана звать функции-планы wf_write_plan.h, а не только тестировать их
 need spectrogram.c 1 'if (wf_row_skip_zero(s_wf_snap->valid, s_row, WF_CHANNELS)) {'
@@ -83,8 +85,8 @@ need spectrogram.c 1 'v6_end_session(unwritten, true);'
 need spectrogram.c 1 'return wf6_parse_stride(hdr, WF_ROW_BYTES);'
 need web_waterfall.c 1 'if (!wf6_export_step(&ex, copied, &flags)) continue;'
 need spectrogram.c 1 'fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);'   # v7: never reuses an existing segment name
-need spectrogram.c 1 'int rc = wf_v7_append_sync(&s_v7, &r, s_row_pack, WF_V7_WORK_BYTES);'   # v7: durable sync per row
-need spectrogram.c 1 'if (rc != ASWF7_OK || !s_v7.closed_size || bytes != s_v7.closed_size)'
+need spectrogram.c 1 'int rc = wf_v8_append_sync(&s_v8, &r, meta->dose_tag, meta->dose, s_row_pack, WF_V7_WORK_BYTES);'   # v7: durable sync per row
+need spectrogram.c 1 'if (rc != ASWF8_OK || !s_v8.closed_size || bytes != s_v8.closed_size)'
 need spectrogram.c 1 'if (!s_seg_fp && wf_open_may_try(&s_open_backoff, esp_timer_get_time())) {'
 need spectrogram.c 1 'rotate = wf_seg_params_changed(s_seg_interval, iv, s_seg_has_cal, s_seg_cal,'
 need spectrogram.c 2 'reg_set_info(idx, &scan.info);'   # 1.2.45 F2: seg_reconcile and the rebuild
@@ -96,7 +98,7 @@ need spectrogram.c 1 'out.rid_ok = wf_seg_rid_parse(hb, hn, out.rid);'   # 1.2.4
 need spectrogram.c 2 'reg_set_rid(idx, scan.rid_ok, scan.rid);'          # seg_reconcile and the rebuild
 need spectrogram.c 1 'reg_set_rid(idx, true, id);'                        # new segment: the id written into its header
 need spectrogram.c 1 'if (!s_seg_reg) {   /* audit F3: no registry - nothing to rebuild into */'
-need web_waterfall.c 1 'char buf[WF_STATUS_BUF];'
+need web_waterfall.c 1 'char buf[WF_STATUS_BUF + 192];'
 need spectrogram.c 3 'unlink(WF_REF_FILE);'   # wf_ref_save (перед rename), restore, start
 # #RB-STK-1: перезагрузка из esp_timer/sys_evt — в своей задаче
 need wifi_manager.c 1 'if (xTaskCreate(fb_reboot_task, "fb_reboot", 6144, NULL, 5, NULL) == pdPASS) return;'
@@ -136,7 +138,8 @@ need tcp_bridge.c  1 'xTaskCreatePinnedToCore(tcp_rx_task,     "tcp_rx",  5120, 
 need tcp_bridge.c  0 'uint8_t buf[1024];'
 need tcp_bridge.c  0 'vTaskDelete(NULL); return; }'                        # F-5: отказ буфера не убивает задачу
 # Разбор 1c57e98 / Codeaudit 19:49: база AWF-3, устаревшая опора (F-4), рукопожатие wf_task↔prepare_reboot (LK-16)
-need spectrogram.c 3 '&& wf_base_zero();'
+need spectrogram.c 2 '&& wf_base_zero();'
+need spectrogram.c 1 's_prev_valid = wf_base_zero();'
 need spectrogram.c 1 'if (rs == s_wf_resync_seen) s_pre_rst_valid = false;'
 need spectrogram.c 1 'for (int i = 0; i < 200 && s_wf_busy; i++) vTaskDelay(pdMS_TO_TICKS(10));'
 need spectrogram.c 1 's_wf_busy = true;    /* до проверки recording'
@@ -144,8 +147,12 @@ need main.c        1 'if (t_cjson_try) return;'
 need spectrogram.c 1 's_pre_rst_bins = s_ref_bins;'                        # один PSRAM-буфер на две роли (min_free_heap)
 # Разбор 45cc8ae..5859f53 pass3 F-02: сброс флага итерации; опора файла потребляется один раз и РАНЬШЕ захвата опоры до Сброса
 need spectrogram.c 1 's_wf_busy = false;   /* LK-16'
-rp=$(awk '{c=$0; sub(/\r$/,"",c); sub(/^[ \t]+/,"",c)} p == "if (s_ref_pending) {" {n++; if (c == "s_ref_pending = false;") a++}
-  {p=c} END{print (n == 0 || (n == 1 && a == 1)) ? "ok" : "bad " n+0 "/" a+0}' spectrogram.c)
+rp=$(awk '/if \(s_ref_pending\) \{/ {n++}
+  /if \(!wf_recover_live\(commits, s_wf_snap->valid\)\) continue;/ {live=FNR}
+  /bool recover = wf_recover_check/ {check=FNR}
+  n==2 && !clear && /s_ref_pending = false;/ {clear=FNR}
+  /memcpy\(s_prev, s_ref_bins,/ {copy=FNR}
+  END{print (n==2 && live && live<check && check<clear && clear<copy) ? "ok" : "bad"}' spectrogram.c)
 [ "$rp" = ok ] || { echo "WIRING FAIL spectrogram.c: s_ref_pending not cleared when the file reference is consumed ($rp)"; RC=1; }
 ord=$(awk '/if \(s_ref_pending\) \{/ && !a {a=FNR} /memcpy\(s_pre_rst_bins, s_prev, WF_CHANNELS/ && !b {b=FNR}
   END{print (!a || !b || a < b) ? "ok" : "bad " a "/" b}' spectrogram.c)
@@ -165,14 +172,21 @@ if [ -f ../web/index.html ]; then
     need ../web/index.html 1 'function lg(m,at){if(!logEl)return;var a='
     # S-01 (1.2.30): страницы шлют CSRF-токен на тяжёлых GET
     need ../web/service.html   2 'await gget("/api/settings/backup");'
-    need ../web/system.html    1 'await gget("/api/ota/github/check")'
-    need ../web/waterfall.html 1 'hf.call(window,"/api/waterfall/window?rows=256",{headers:{"X-CSRF-Token":csrfToken}})'
+    need ../web/system.html 0 '/api/ota/github/install'
+    need ../web/system.html 1 'waveshare-s3-eth.ota.bin'
+    need ../web/waterfall.html 1 'recFetchAb("/api/waterfall/window?rows=256")'
+    need ../web/waterfall.html 1 'async function recFetchAb(u){'
+    need ../web/waterfall.html 1 'hf.call(window,u,{signal:run.signal,headers:{"X-CSRF-Token":csrfToken}})'
 fi
 # S-01 (1.2.30): тяжёлые GET требуют CSRF-токен на стороне платы (отступ: закомментированная строка не считается)
-need web_server.c    2 '    if (!csrf_check(req)) return ESP_FAIL;   // S-01 (1.2.30)'
+# GitHub check and install now return 403 unconditionally.
+need web_server.c    1 '    if (!csrf_check(req)) return ESP_FAIL;   // S-01 (1.2.30)'
 need web_waterfall.c 1 '    if (!web_csrf_check(req)) return ESP_FAIL;   // S-01 (1.2.30)'
 # LK-07 (1.2.30): проверка релиза GitHub — не в задаче httpd; решение запуск/ожидание/готовое — ota_gh_check_state.h
-need web_server.c        1 '    ota_gh_check_async(resp, sizeof(resp));'
+need web_server.c 0 'ota_gh_check_async('
+need web_server.c 0 'ota_gh_install_start('
+need web_server.c 2 'handle_ota_wrong_profile,'
+need web_server.c 1 'HTTPD_403_FORBIDDEN, "Use waveshare-s3-eth.ota.bin"'
 need ota_github_client.c 1 '    ota_chk_act_t act = ota_chk_decide(s_chk_state, age_ms, OTA_GH_CHECK_KEEP_MS);'
 need ota_github_client.c 1 '        if (xTaskCreatePinnedToCore(ota_gh_check_task, "ota_gh_chk", OTA_GH_CHK_STACK, NULL, 3, NULL, 1) != pdPASS) {'
 need ota_github_client.c 1 '    s_chk_state = OTA_CHK_DONE;'
@@ -212,7 +226,7 @@ need ../web/waterfall.html 1 'if(!r.ok)lg("stop: HTTP "+r.status);'
 # P2-2 журнал: обрыв потока = ESP_FAIL (не «успешный» 200), P2-3 клиент окна с токеном, P1-1 режим шва по sha256
 need web_waterfall.c 1 '    if (rc != ESP_OK) httpd_sess_trigger_close(j.req->handle, httpd_req_to_sockfd(j.req));'
 need web_waterfall.c 1 '    if (s_dl_active) return wf_dl_busy(req);'
-need web_waterfall.c 1 '    if (xTaskCreatePinnedToCore(wf_dl_task, "wf_dl", WF_DL_STACK, j, 5, NULL, 1) != pdPASS) {'
+need web_waterfall.c 1 '    if (xTaskCreatePinnedToCore(wf_dl_task, "wf_dl", WF_DL_STACK, j, h == h_history ? 1 : 5, NULL, 1) != pdPASS) {'
 need debug_log_ring.c 2 'err = ESP_FAIL; break; }'
 need ../scripts/waterfall_n42.py 1 'headers={"X-CSRF-Token": tok}'
 need ../scripts/wf_pull_client.py 1 '        return h is not None and h == hashlib.sha256(blob).hexdigest()'
@@ -243,7 +257,7 @@ need web_server.c 2 '    for (int waited = 0; waited < SETTINGS_RAW_WAIT_MS; wai
 need web_server.c   1 '    (void)spectrogram_flush_tail(1200);'
 need tcp_bridge.c   1 '        if (saw_rst) (void)spectrogram_flush_tail(1200);'
 need usb_host_cdc.c 1 '    if (cmd_is_device_reset(cmd0)) (void)spectrogram_flush_tail(1200);'
-need spectrogram.c  1 '        if (!wf_tail_should_row(tail_force, now_time, s_prev_time, iv)) continue;'
+need spectrogram.c  1 '        } else if (!wf_tail_should_row(tail_force, now_time, s_prev_time, iv)) continue;'
 need spectrogram.c  1 '        if (tail_force) { s_tail_force = false; s_tail_inflight = true; }'
 need spectrogram.c  1 '        if (s_tail_inflight) { s_tail_inflight = false; if (s_tail_done) xSemaphoreGive(s_tail_done); }'
 need spectrogram.c  1 '    xSemaphoreGive(s_commit_sig);            // разбудить wf_task вне очереди'
@@ -282,8 +296,8 @@ need ../web/index.html   1 'Math.pow(v/mx,1/Math.E)'                            
 need ../web/index.html   1 'var NM=(NV>=N)?N-1:NV;'                                         # MX-11: канал переполнения вне масштаба
 need monitor.c           1 'ring_push_dose(tsec, counts - prev_counts, (uint16_t)dur, t_dc, dose_ws);'   # MX-12
 need web_server.c        1 'smp[i].t_dc < 0 ? "-" : ""'                                     # MX-12: знак при -0.x
-need ../web/monitor.html 1 'pushBase(pend[k][0],pend[k][1],pend[k][2],pend[k][3]);'         # MX-12
-need ../web/monitor.html 1 '"rel_err_pct","temp_c"]'                                       # MX-12: колонка в CSV
+need ../web/monitor.html 1 'pushBase(pend[k][0],pend[k][1],pend[k][2],pend[k][3],pend[k][4],pend[k][5]);'         # MX-12
+need ../web/monitor.html 1 '"rel_err_pct","temp_c","dose_rate_uSv_h"]'                                       # MX-12: колонка в CSV
 # 1.2.31: импорт фона в «Сохранённые» (design-1.2.31-import.md) + дефект «любой POST /api/saved/* удаляет запись»
 need web_server.c 1 '#include "spectrum_import_plan.h"'
 line web_server.c 1 'int idx = saved_delete_index(req->uri);'                       # удаление — только /api/saved/<i>/delete, иначе 404

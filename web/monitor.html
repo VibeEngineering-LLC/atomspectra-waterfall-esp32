@@ -28,7 +28,10 @@ nav .on{ font-weight:600; color:#e8efe2; border-bottom:2px solid var(--accent); 
 .mut{ color:#6b756a; }
 .ttl{ font-size:14px; font-weight:600; color:#e8efe2; margin-bottom:13px; display:flex; align-items:center; gap:8px; }
 .grid{ display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:14px; }
-.grid-3{ display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:14px; }
+.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
+.metrics .panel{min-width:0;overflow-wrap:anywhere}
+@media(max-width:1160px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:600px){.metrics{grid-template-columns:1fr}}
 .kv{ display:flex; justify-content:space-between; gap:12px; padding:7px 0; border-bottom:1px solid #161c15; font-size:12.5px; }
 .kv span:first-child{ color:#7c887c; } .kv span:last-child{ color:#dfe5dc; text-align:right; font-variant-numeric:tabular-nums; }
 .btn{ border-radius:8px; padding:9px 14px; font-size:12.5px; cursor:pointer; background:#161b14; border:1px solid #2a322a; color:var(--txt); }
@@ -53,7 +56,14 @@ table.mon th,table.mon td{ border-bottom:1px solid #1b211a; padding:7px 9px; tex
 table.mon th{ color:var(--accent); font-weight:600; font-size:11px; position:sticky; top:0; background:var(--panel); }
 table.mon td:first-child,table.mon th:first-child{ text-align:left; color:#8a9686; }
 .twrap{ max-height:340px; overflow:auto; border:1px solid var(--bd); border-radius:8px; }
-canvas{ width:100%; height:auto; display:block; }
+canvas{width:100%;height:clamp(245px,26vw,355px);display:block}
+.chart-wrap{position:relative}
+#chart-tip{position:absolute;top:5px;padding:7px 10px;background:#0a0c0af2;color:var(--txt);font-size:11px;line-height:1.55;pointer-events:none;white-space:pre-line;border:1px solid #344237;border-radius:6px}
+.dose-toggle{display:inline-flex;align-items:center;gap:5px;color:#bba2ff;font-size:11px;cursor:pointer}
+.dose-toggle input{accent-color:#bba2ff}
+#live-dose{color:#bba2ff}
+@media(max-width:480px){.wrap{padding:12px 9px 0}.panel{padding:10px;min-width:0}.ttl{flex-wrap:wrap}#wf-quality{overflow-wrap:anywhere}}
+
 @media (max-width:480px){  /* #UI-MOB: 375px - шапка переносится (как на главной), чипы не шире экрана */
 header{ flex-wrap:wrap; gap:10px; padding:12px 12px; }
 .brand{ min-width:0; flex-wrap:wrap; gap:10px; }
@@ -94,7 +104,7 @@ header{ flex-wrap:wrap; gap:10px; padding:12px 12px; }
 </div>
 </section>
 
-<div class="grid-3">
+<div class="metrics">
 <section class="panel">
 <div class="ttl"><span style="color:var(--accent)">&#9673;</span> <span data-i18n="live.title">Текущий CPS</span></div>
 <div class="big"><span id="live-cps">—</span> <small>cps</small></div>
@@ -102,6 +112,11 @@ header{ flex-wrap:wrap; gap:10px; padding:12px 12px; }
 <div class="kv" style="margin-top:8px"><span data-i18n="live.total">Всего импульсов</span><span id="live-total">—</span></div>
 <div class="kv"><span data-i18n="live.devtime">Время набора, с</span><span id="live-time">—</span></div>
 <div class="kv"><span data-i18n="live.avg">Средний CPS за набор (живое время)</span><span id="live-avg">—</span></div>
+</section>
+<section class="panel">
+<div class="ttl"><span style="color:#bba2ff">&#9673;</span> <span data-i18n="dose.title">Мощность дозы</span></div>
+<div class="big"><span id="live-dose">—</span> <small data-i18n="dose.unit">мкЗв/ч</small></div>
+<div class="kv" style="margin-top:8px"><span data-i18n="dose.window">Окно усреднения, с</span><span id="dose-win">—</span></div>
 </section>
 <section class="panel">
 <div class="ttl"><span style="color:var(--accent)">&#8721;</span> <span data-i18n="avg.title">Средний CPS (сессия)</span></div>
@@ -118,13 +133,15 @@ header{ flex-wrap:wrap; gap:10px; padding:12px 12px; }
 <div class="kv" style="margin-top:8px"><span data-i18n="last.counts">Импульсов</span><span id="last-counts">—</span></div>
 <div class="kv"><span data-i18n="last.dur">Длит., с</span><span id="last-dur">—</span></div>
 </section>
+
 </div>
 
 <section class="panel">
 <div class="ttl" style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
 <span><span style="color:var(--accent)">&#8961;</span> <span data-i18n="chart.title">CPS по интервалам</span></span>
 <span class="mut" style="font-size:11px"><span style="color:var(--accent)">&#9644;</span> <span data-i18n="chart.raw">сырые</span>&nbsp;&nbsp;<span style="color:#ff8c1a">&#9644;</span> SMA</span>
-<span class="mut" style="font-size:11px;display:flex;align-items:center;gap:5px"><span data-i18n="chart.xunit">Шкала X:</span>
+<label class="dose-toggle"><input type="checkbox" id="chart-dose" checked> ▬ <span data-i18n="dose.series">МД, мкЗв/ч · справа</span></label>
+<span class="mut" style="font-size:11px;display:flex;align-items:center;gap:5px;flex-wrap:wrap"><span data-i18n="chart.xunit">Шкала X:</span>
 <button class="xu on" id="xu-auto" onclick="setXUnit('auto')" data-i18n="chart.xu.auto">авто</button>
 <button class="xu" id="xu-s" onclick="setXUnit('s')" data-i18n="chart.xu.s">с</button>
 <button class="xu" id="xu-m" onclick="setXUnit('m')" data-i18n="chart.xu.m">м</button>
@@ -133,9 +150,9 @@ header{ flex-wrap:wrap; gap:10px; padding:12px 12px; }
 <label class="mut" style="font-size:11px;margin-left:auto;display:flex;align-items:center;gap:8px"><span data-i18n="chart.smaWin">Окно SMA, отсчётов</span>
 <input type="number" id="smaWin" min="2" max="200" step="1" value="10" oninput="try{localStorage.setItem('aswf-sma-win',this.value)}catch(e){};drawChart()" style="width:64px;background:#0d110c;color:var(--txt);border:1px solid #2a322a;padding:4px 8px;border-radius:6px;font-family:inherit;font-size:12px"></label>
 </div>
-<div id="wf-quality"></div>
-<canvas id="chart" width="1400" height="300"></canvas>
+<div class="chart-wrap"><canvas id="chart" width="1400" height="300"></canvas><div id="chart-tip" role="tooltip" hidden></div></div>
 </section>
+<div id="wf-quality"></div>
 
 <section class="panel">
 <div class="ttl"><span style="color:var(--accent)">&#9776;</span> <span data-i18n="tbl.title">Отсчёты мониторинга</span></div>
@@ -148,6 +165,7 @@ header{ flex-wrap:wrap; gap:10px; padding:12px 12px; }
 <th data-i18n="tbl.cps">CPS</th>
 <th data-i18n="tbl.rel">δ, %</th>
 <th>t, &deg;C</th>
+<th data-i18n="dose.table">МД, мкЗв/ч</th>
 </tr></thead>
 <tbody id="tbody"></tbody>
 </table>
@@ -170,7 +188,8 @@ var DICT={
   "live.title":"Текущий CPS","live.hint":"мгновенное значение с прибора","live.total":"Всего импульсов","live.devtime":"Время набора, с","live.avg":"Средний CPS за набор (живое время)",
   "avg.title":"Средний CPS (сессия)","avg.rel":"отн. погрешность","avg.samples":"Отсчётов","avg.counts":"Импульсов в сессии","avg.dur":"Длит. сессии, с",
   "last.title":"Последний интервал","last.counts":"Импульсов","last.dur":"Длит., с",
-  "chart.title":"CPS по интервалам","chart.raw":"сырые","chart.smaWin":"Окно SMA, отсчётов",
+  "dose.title":"Мощность дозы","dose.unit":"мкЗв/ч","dose.window":"Окно, с","dose.series":"МД, мкЗв/ч · справа","dose.table":"МД, мкЗв/ч",
+  "chart.title":"Мониторинг по интервалам","chart.raw":"CPS","chart.smaWin":"Окно SMA, отсчётов",
   "chart.xunit":"Шкала X:","chart.xu.auto":"авто","chart.xu.s":"с","chart.xu.m":"м","chart.xu.h":"ч",
   "chart.zoomHint":"зум ×%1 · 2× клик — сброс",
   "tbl.title":"Отсчёты мониторинга","tbl.ts":"Время","tbl.dur":"Δt, с","tbl.counts":"Импульсы","tbl.cps":"CPS","tbl.sig":"σ, cps","tbl.rel":"δ, %",
@@ -187,7 +206,8 @@ var DICT={
   "live.title":"Current CPS","live.hint":"instantaneous value from device","live.total":"Total counts","live.devtime":"Acquisition time, s","live.avg":"Mean CPS over acquisition (live time)",
   "avg.title":"Mean CPS (session)","avg.rel":"relative error","avg.samples":"Samples","avg.counts":"Counts in session","avg.dur":"Session duration, s",
   "last.title":"Last interval","last.counts":"Counts","last.dur":"Duration, s",
-  "chart.title":"CPS per interval","chart.raw":"raw","chart.smaWin":"SMA window, samples",
+  "dose.title":"Dose rate","dose.unit":"µSv/h","dose.window":"Window, s","dose.series":"Dose rate, µSv/h · right","dose.table":"Dose rate, µSv/h",
+  "chart.title":"Interval monitoring","chart.raw":"CPS","chart.smaWin":"SMA window, samples",
   "chart.xunit":"X scale:","chart.xu.auto":"auto","chart.xu.s":"s","chart.xu.m":"m","chart.xu.h":"h",
   "chart.zoomHint":"zoom ×%1 · dbl-click — reset",
   "tbl.title":"Monitoring samples","tbl.ts":"Time","tbl.dur":"Δt, s","tbl.counts":"Counts","tbl.cps":"CPS","tbl.sig":"σ, cps","tbl.rel":"δ, %",
@@ -196,7 +216,13 @@ var DICT={
  }
 };
 /* #OPT-13: LANG/t/tfmt/applyI18n/setLang - общий каркас в common-time.js; здесь только перерисовка при смене языка */
-i18nInit(DICT,{onLang:function(){renderStartBtn(); renderStatus(); try{drawChart();}catch(e){}}});
+i18nInit(DICT,{onLang:function(){
+ renderStartBtn();renderStatus();
+ document.querySelectorAll("#live-dose,#tbody td:last-child").forEach(el=>{
+  el.textContent=el.textContent.replace(/[.,]/,LANG==="ru"?",":".");
+ });
+ try{drawChart();}catch(e){}
+}});
 
 function ac(){return getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()||'#34d3c0';}
 
@@ -359,8 +385,25 @@ function handleEpoch(r){
 // (dead-time-корректно): копим подряд идущие сэмплы, пока Σdur < интервала
 // усреднения, затем закрываем. Формулы прежние: cps=ΣN/Σt, σ=√ΣN/Σt (Poisson),
 // δ%=100/√ΣN.
-function pushBase(end,dur,cnt,tc){
- if(!bucket)bucket={devStart:end-dur,devEnd:end,dur:0,counts:0,tS:0,tD:0};
+function doseText(v){
+ if(!Number.isFinite(v))return "—";
+ const s=v.toFixed(2);
+ return LANG==="ru"?s.replace(".",","):s;
+}
+async function dosePoll(){
+ let r;
+ try{
+  const res=await fetch("/api/status",{cache:"no-store"});
+  if(res.ok)r=await res.json();
+ }catch(_){}
+ document.getElementById("live-dose").textContent=doseText(r?.analyzer_connected===false?null:r?.dose_rate);
+ document.getElementById("dose-win").textContent=Number.isFinite(r?.dose_w)?r.dose_w:"—";
+}
+function pushBase(end,dur,cnt,tc,dose,seqGap){
+ const gap=!!seqGap||(bucket?bucket.devEnd:samples.length?samples[samples.length-1].devEnd:end-dur)!==end-dur;
+ if(bucket&&gap)closeBucket();
+ if(!bucket)bucket={devStart:end-dur,devEnd:end,dur:0,counts:0,tS:0,tD:0,doseSum:0,gap:gap};
+ bucket.doseSum+=Number.isFinite(dose)&&dose>=0?dose*dur:NaN;
  bucket.dur+=dur; bucket.counts+=cnt; bucket.devEnd=end;
  if(typeof tc==="number"&&isFinite(tc)){bucket.tS+=tc*dur;bucket.tD+=dur;}   // #MX-12: средняя T1 за ведро (взвешенно по времени)
  if(bucket.dur>=intervalSec())closeBucket();
@@ -372,7 +415,7 @@ function closeBucket(){
  var sig=Math.sqrt(Math.max(b.counts,0))/b.dur;
  var rel=(b.counts>0)?(100/Math.sqrt(b.counts)):NaN;
  var ts=new Date(anchorWall>0?(anchorWall-(anchorEnd-b.devEnd)*1000):Date.now());
- var smp={ts:ts,devStart:b.devStart,devEnd:b.devEnd,dur:b.dur,counts:b.counts,cps:cps,sig:sig,rel:rel,temp:(b.tD>0?b.tS/b.tD:NaN)};
+ var smp={ts:ts,devStart:b.devStart,devEnd:b.devEnd,dur:b.dur,counts:b.counts,cps:cps,sig:sig,rel:rel,gap:b.gap,dose:b.doseSum/b.dur,temp:(b.tD>0?b.tS/b.tD:NaN)};
  samples.push(smp);
  sessCounts+=b.counts; sessDur+=b.dur;
  noteCleared=false;
@@ -391,7 +434,7 @@ async function syncSeries(){
    // Не собираем → только зондируем курсоры платы: since за пределом серии
    // даёт пустой samples + актуальные next_seq/epoch (дёшево).
    var since=collecting?lastSeq:4294967294;
-   var r=await(await fetch("/api/monitor/series?since="+since,{cache:"no-store"})).json();
+   var r=await(await fetch("/api/monitor/series?since="+since+"&dose=1",{cache:"no-store"})).json();
    if(!r||typeof r.next_seq!=="number")break;
    if(gen!==syncGen){ pend=[]; break; }   // #MON-2: пока ждали — сменился режим, сэмплы не наши
    window.WFQuality?.series(r);
@@ -405,8 +448,8 @@ async function syncSeries(){
      var seq=f+i;
      if(seq<=lastSeq)continue;                 // дубль/перекрытие запросов
      if(frozen&&seq>rebuildStop)break;         // хвост за границей замороженной сессии — не наш
+     pend.push([arr[i][0],arr[i][1],arr[i][2],arr[i][3],arr[i][4],seq!==lastSeq+1]);
      lastSeq=seq;
-     pend.push(arr[i]);
     }
    }
    if(!collecting)break;
@@ -422,7 +465,7 @@ async function syncSeries(){
    // сессии якорь сохранён на Стопе (aw/ae в localStorage) — не трогаем.
    anchorEnd=pend[pend.length-1][0]; anchorWall=Date.now();
   }
-  for(var k=0;k<pend.length;k++)pushBase(pend[k][0],pend[k][1],pend[k][2],pend[k][3]);
+  for(var k=0;k<pend.length;k++)pushBase(pend[k][0],pend[k][1],pend[k][2],pend[k][3],pend[k][4],pend[k][5]);
   if(frozen)bucket=null;   // как Стоп: недобранное ведро отбрасываем
   renderAggregates(); drawChart(); renderStatus(); saveState();
  }
@@ -432,7 +475,7 @@ async function syncSeries(){
 function appendRow(s){
  var tb=document.getElementById("tbody");
  var tr=document.createElement("tr");
- tr.innerHTML="<td>"+hms(s.ts)+"</td><td>"+s.dur+"</td><td>"+s.counts.toLocaleString(lcl())+"</td><td>"+fmtCps(s.cps)+"</td><td>"+(isFinite(s.rel)?s.rel.toFixed(2):"—")+"</td><td>"+(isFinite(s.temp)?s.temp.toFixed(1):"—")+"</td>";
+ tr.innerHTML="<td>"+hms(s.ts)+"</td><td>"+s.dur+"</td><td>"+s.counts.toLocaleString(lcl())+"</td><td>"+fmtCps(s.cps)+"</td><td>"+(isFinite(s.rel)?s.rel.toFixed(2):"—")+"</td><td>"+(isFinite(s.temp)?s.temp.toFixed(1):"—")+"</td><td>"+doseText(s.dose)+"</td>";
  tb.insertBefore(tr,tb.firstChild); // новые сверху
  while(tb.children.length>500) tb.removeChild(tb.lastChild);
 }
@@ -485,9 +528,14 @@ function xTickLabel(tm,stepMs,spanMs){
 function drawChart(){
  var cv=document.getElementById("chart"); if(!cv)return;
  wireChartZoom(cv);
- var ctx=cv.getContext("2d"), W=cv.width, H=cv.height;
+ const enabled=document.getElementById("chart-dose").checked;
+ const W=Math.max(cv.clientWidth||cv.width,200),H=cv.clientHeight||cv.height,dpr=Math.min(3,window.devicePixelRatio||1);
+ if(cv.width!==Math.round(W*dpr))cv.width=Math.round(W*dpr);
+ if(cv.height!==Math.round(H*dpr))cv.height=Math.round(H*dpr);
+ const ctx=cv.getContext("2d");ctx.setTransform(dpr,0,0,dpr,0,0);
+ document.getElementById("chart-tip").hidden=true;cv._tip=null;
  ctx.clearRect(0,0,W,H);
- var padL=64,padR=16,padT=14,padB=26;
+ var padL=54,padR=enabled?63:25,padT=26,padB=26;chartView._left=padL;
  var x0=padL,x1=W-padR,y0=padT,y1=H-padB;
  // Сетка-рамка
  ctx.strokeStyle="rgba(255,255,255,.06)"; ctx.lineWidth=1;
@@ -525,10 +573,11 @@ function drawChart(){
  ctx.fillStyle="#6b756a"; ctx.font="11px ui-monospace,monospace"; ctx.textAlign="right"; ctx.textBaseline="middle";
  for(var g=0;g<=4;g++){ var vv=mn+(mx-mn)*g/4, yy=py(vv);
   ctx.strokeStyle="rgba(255,255,255,.04)"; ctx.beginPath(); ctx.moveTo(x0,yy); ctx.lineTo(x1,yy); ctx.stroke();
-  ctx.fillText(fmtCps(vv),x0-6,yy); }
+  ctx.fillText(fmtCps(vv),x0-6,yy,padL-8); }
+ ctx.textAlign="left";ctx.fillStyle=col;ctx.fillText("CPS",4,9);
  // #UI-38: тики оси X — реальное время в выбранном поясе, шаг по XUNIT (авто/с/м/ч)
  if(span>0){
-  var step=xTickStep(span,XUNIT);
+  var step=xTickStep(span,XUNIT);step*=Math.max(1,Math.ceil(64*span/step/(x1-x0)));
   var sh=tzOffMin()*60000;                  // выравнивание тиков на круглое время пояса
   var tick0=Math.ceil((t0+sh)/step)*step-sh;
   ctx.textAlign="center"; ctx.textBaseline="top"; ctx.font="10px ui-monospace,monospace";
@@ -549,6 +598,45 @@ function drawChart(){
  ctx.strokeStyle=SMA_COL; ctx.lineWidth=2.4; ctx.beginPath();
  for(i=0;i<sma.length;i++){ var sx=px(i), sy=py(sma[i]); i?ctx.lineTo(sx,sy):ctx.moveTo(sx,sy); }
  ctx.stroke();
+ if(enabled){
+  const color="#bba2ff";
+  ctx.fillStyle=color;ctx.textAlign="right";ctx.textBaseline="middle";ctx.font="11px ui-monospace,monospace";
+  ctx.fillText(t("dose.unit"),W-3,9);
+  const ds=data.map(s=>s.dose).filter(Number.isFinite);
+  if(ds.length){
+   const minDose=Math.min(...ds),maxDose=Math.max(...ds);
+   // Границы и шаг шкалы в сотых мкЗв/ч. Сами точки остаются исходными.
+   const margin=Math.max((maxDose-minDose)*10,maxDose*.5,.25);
+   const bottom=Math.max(0,Math.floor(minDose*100-margin)),top=Math.ceil(maxDose*100+margin);
+   const tick=Math.max(1,Math.ceil((top-bottom)/4));
+   const base=Math.max(0,Math.round((bottom+top)/2)-2*tick);
+   const lo=base/100,hi=(base+4*tick)/100;
+   const dy=d=>y1-(y1-y0)*(d-lo)/(hi-lo);
+   for(let j=0;j<=4;j++){
+    const v=(base+j*tick)/100;
+    ctx.fillText(doseText(v),W-3,dy(v),padR-6);
+   }
+   ctx.beginPath();ctx.lineWidth=1.6;ctx.strokeStyle=color;
+   let prev=false;
+   data.forEach((s,j)=>{
+    if(!Number.isFinite(s.dose)){prev=false;return}
+    const x=px(j),y=dy(s.dose);
+    if(prev&&!s.gap&&s.devStart===data[j-1].devEnd)ctx.lineTo(x,y);else ctx.moveTo(x,y);
+    ctx.fillRect(x-1.7,y-1.7,3.4,3.4);prev=true;
+   });
+   ctx.stroke();
+  }else ctx.fillText("—",W-3,y0);
+ }
+ cv._tip=function(clientX){
+  const tip=document.getElementById("chart-tip"),x=clientX-cv.getBoundingClientRect().left;
+  if(x<x0-3||x>x1+3){tip.hidden=true;return}
+  let j=0;while(j+1<data.length&&px(j)+px(j+1)<2*x)j++;
+  const s=data[j];
+  tip.textContent=hms(s.ts)+" · "+s.dur+" "+t("chart.xu.s")+"\nCPS "+fmtCps(s.cps)+" · SMA "+fmtCps(sma[j])+
+    (enabled?"\n"+t("dose.title")+" "+doseText(s.dose)+" "+t("dose.unit"):"");
+  tip.hidden=false;
+  tip.style.left=Math.max(0,Math.min(W-tip.offsetWidth,px(j)<W/2?px(j)+9:px(j)-tip.offsetWidth-9))+"px";
+ };
  // Индикатор зума (когда не в авто-режиме)
  if(chartView.cnt!=null || chartView.end!=null){
   ctx.fillStyle="#6b756a"; ctx.font="10px ui-monospace,monospace"; ctx.textAlign="left"; ctx.textBaseline="top";
@@ -557,13 +645,16 @@ function drawChart(){
 }
 function wireChartZoom(cv){
  if(cv.__zoomWired)return; cv.__zoomWired=true;
+ cv.addEventListener("pointermove",e=>{if(!dragging)cv._tip?.(e.clientX)});
+ cv.addEventListener("pointerdown",e=>cv._tip?.(e.clientX));
+ cv.addEventListener("pointerleave",()=>document.getElementById("chart-tip").hidden=true);
  // Колесо — зум по X вокруг курсора
  cv.addEventListener("wheel",function(e){
   e.preventDefault();
   var N=samples.length; if(N<2)return;
   var cnt=chartView._cnt||Math.min(DEF_VIEW,N), start=chartView._start||0, pw=chartView._plotW||1;
   var rect=cv.getBoundingClientRect();
-  var relX=(e.clientX-rect.left)*(cv.width/rect.width)-64; // px в области графика
+  var relX=(e.clientX-rect.left)-chartView._left; // px в области графика
   var frac=clampNum(relX/pw,0,1);
   var anchorIdx=start+frac*(cnt-1); // индекс под курсором
   var factor=e.deltaY<0?0.8:1.25;
@@ -587,7 +678,7 @@ function wireChartZoom(cv){
   if(!dragging)return;
   var N=samples.length, cnt=chartView._cnt||Math.min(DEF_VIEW,N), pw=chartView._plotW||1;
   var rect=cv.getBoundingClientRect();
-  var dxPx=(e.clientX-dragX)*(cv.width/rect.width);
+  var dxPx=(e.clientX-dragX);
   var dIdx=Math.round(-dxPx/pw*cnt); // тянем вправо → раньше по времени
   var nEnd=clampNum(baseEnd+dIdx,cnt,N);
   chartView.cnt=cnt; chartView.end=(nEnd>=N)?null:nEnd;
@@ -605,13 +696,13 @@ function exportCsv(){
  var lines=[];
  lines.push("# AtomSpectra Gateway — CPS monitoring");
  lines.push("# exported "+isoLocal(new Date())+"  tz "+tzLabel()+"  host "+location.hostname);
- lines.push(["timestamp","dev_time_start_s","dev_time_end_s","duration_s","counts","mean_cps","sigma_cps","rel_err_pct","temp_c"].join(sep));
+ lines.push(["timestamp","dev_time_start_s","dev_time_end_s","duration_s","counts","mean_cps","sigma_cps","rel_err_pct","temp_c","dose_rate_uSv_h"].join(sep));
  for(var i=0;i<samples.length;i++){ var s=samples[i];
   lines.push([isoLocal(s.ts),s.devStart,s.devEnd,s.dur,s.counts,
    (isFinite(s.cps)?s.cps.toFixed(6):""),
    (isFinite(s.sig)?s.sig.toFixed(6):""),
    (isFinite(s.rel)?s.rel.toFixed(4):""),
-   (isFinite(s.temp)?s.temp.toFixed(1):"")].join(sep)); }
+   (isFinite(s.temp)?s.temp.toFixed(1):""),Number.isFinite(s.dose)?s.dose.toFixed(8):""].join(sep)); }
  // сводка сессии
  if(sessDur>0){ var g=sessCounts/sessDur, gs=Math.sqrt(Math.max(sessCounts,0))/sessDur, gr=sessCounts>0?100/Math.sqrt(sessCounts):NaN;
   lines.push("# session_mean_cps"+sep+g.toFixed(6)+sep+"sigma"+sep+gs.toFixed(6)+sep+"rel_pct"+sep+(isFinite(gr)?gr.toFixed(4):"")); }
@@ -638,6 +729,10 @@ async function savePrefix(){var e=document.getElementById("fx-prefix"),st=docume
  document.getElementById("ip-chip").textContent=location.hostname;
  // #MON-1: живая панель + синк серии с платы раз в 2 с; серия дотягивается
  // циклом внутри syncSeries — пропуски фона/F5/закрытой вкладки закрываются сами.
+ const toggle=document.getElementById("chart-dose");
+ try{toggle.checked=localStorage.getItem("aswf-mon-dose")!=="0"}catch(_){}
+ toggle.onchange=()=>{try{localStorage.setItem("aswf-mon-dose",toggle.checked?"1":"0")}catch(_){}drawChart()};
+ dosePoll();(window.pollWhileVisible||setInterval)(dosePoll,10000);
  livePoll(); syncSeries();
  (window.pollWhileVisible||setInterval)(function(){ return Promise.all([livePoll(), syncSeries()]); },2000);
  window.addEventListener("resize",drawChart);

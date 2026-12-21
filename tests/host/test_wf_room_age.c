@@ -94,7 +94,7 @@ U static float s_seg_cal[CALIB_COEFFS];
 U static int   s_seg_cal_n;
 U static char  s_seg_serial[8];
 U static struct { uint32_t rec_session; } s_v6;
-U static aswf7_writer s_v7;
+U static aswf8_writer s_v8;
 U static uint8_t s_row_pack[16];
 U static uint8_t *s_g64;   /* 1.2.44: NULL keeps the RAW16 path in this space/age harness */
 uint32_t wf_v7_pack_row(const uint16_t *v, uint32_t n, uint8_t *out, size_t cap, uint8_t *code)
@@ -109,7 +109,7 @@ U static snap_t *s_snap = &s_snap_obj;
 typedef struct { int fails; } wf_open_backoff_t;
 U static wf_open_backoff_t s_open_backoff;
 
-typedef struct { uint32_t ts; } wf_row_meta_t;
+typedef struct { uint32_t ts; float dose; uint8_t dose_tag; } wf_row_meta_t;
 
 /* ---------- wf_v7 globals (declared in header) ---------- */
 uint64_t wf_v7_append_us;
@@ -123,15 +123,16 @@ uint64_t wf_v7_effective_free(uint64_t total, uint64_t used, uint64_t dup)
     return used > total ? 0 : total - used;
 }
 
-bool wf_v7_rotate_before(const aswf7_writer *w, uint32_t payload_len, uint64_t limit)
+bool wf_v8_rotate_before(const aswf8_writer *w, uint32_t payload_len, uint64_t limit)
 {
     (void)w; (void)payload_len; (void)limit;
     return false;
 }
 
-int wf_v7_append_sync(aswf7_writer *w, const aswf7_row *r,
+int wf_v8_append_sync(aswf8_writer *w, const aswf8_row *r, uint8_t tag, float dose,
                       uint8_t *buf, size_t len)
 {
+    (void)tag; (void)dose;
     (void)w; (void)r; (void)buf; (void)len;
     return append_rc;
 }
@@ -283,7 +284,7 @@ U static int   seg_cal_n(const void *s) { (void)s; return 0; }
 #define v6_row_account(...)       ((void)0)
 #define reg_update_open(...)      ((void)0)
 #define seg_reg_close_dropped(...) ((void)0)
-#define aswf7_abort(...)          ((void)0)
+#define aswf8_abort(...)          ((void)0)
 #define reg_set_info(...)         ((void)0)   /* 1.2.45: record info of the open segment */
 #include "wf_seg_info.h"
 U static wf_seg_info_t s_seg_info;
@@ -328,7 +329,7 @@ static void setup(int nseg, uint32_t seg_bytes)
     s_seg_cal_n = 0;
     memset(s_seg_serial, 0, sizeof(s_seg_serial));
     memset(&s_v6, 0, sizeof(s_v6));
-    memset(&s_v7, 0, sizeof(s_v7));
+    memset(&s_v8, 0, sizeof(s_v8));
     memset(s_row_pack, 0, sizeof(s_row_pack));
     s_write_samples = 0;
     s_write_us_total = 0;
@@ -509,7 +510,7 @@ static void case_o(void)
     printf("case o\n");
     setup(0, 0);
     row();
-    append_rc = ASWF7_E_SYNC;
+    append_rc = ASWF8_E_SYNC;
     row();
     CHECK((s_last_fin_err & WF_FIN_ROW_FSYNC) != 0);
     CHECK((s_last_fin_err & WF_FIN_ROW_WRITE) == 0);

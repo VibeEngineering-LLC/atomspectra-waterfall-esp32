@@ -10,7 +10,7 @@
 
 typedef struct {
     uint32_t idx;        /* segment index, file name seg_%05u.aswf */
-    uint8_t  format;     /* 7 = ASWF 7, others are skipped */
+    uint8_t  format;     /* 7/8 = native, others are skipped */
 } wf_hist_seg_t;
 
 typedef struct {
@@ -77,7 +77,7 @@ static inline uint32_t wf_hist_run(const wf_hist_req_t *q, const wf_hist_seg_t *
     /* Step 1: build ord (indices into segs, format==7), insertion-sort by idx. */
     uint16_t ord_n = 0;
     for (uint32_t i = 0; i < n && ord_n < WF_HIST_MAX_FILES; i++) {
-        if (segs[i].format == 7)
+        if (segs[i].format == 7 || segs[i].format == 8)
             ord[ord_n++] = (uint16_t)i;
     }
     /* insertion sort ascending by segs[ord[k]].idx */

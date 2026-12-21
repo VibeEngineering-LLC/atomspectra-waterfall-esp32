@@ -1,6 +1,6 @@
 # AtomSpectra → ESP32-S3 → Web UI
 
-> **Waveshare ESP32-S3-ETH sd6** · [Board-specific images and installation (RU)](docs/WAVESHARE-S3-ETH.md). Use the Waveshare images only. The generic guide below covers the base release.
+> **Waveshare ESP32-S3-ETH sd23.1** · [Board-specific images and installation (RU)](docs/WAVESHARE-S3-ETH.md). Use the Waveshare images only. The generic guide below covers the base release.
 
 
 [🇷🇺 Русская версия](README.md) · **🇬🇧 English**

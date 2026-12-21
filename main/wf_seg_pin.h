@@ -18,12 +18,13 @@
 #define WF_PIN_UNLINK_SLOTS 4
 
 typedef struct {
-    uint32_t pull;                             /* segment being read by HTTP layer, or WF_PIN_NONE */
+    // One entry per reader, including simultaneous reads of the same file.
+    uint32_t readers[4], used;
     uint32_t unlinking[WF_PIN_UNLINK_SLOTS];   /* segments being unlinked, WF_PIN_NONE = free slot */
 } wf_pull_pin_t;
 
 static inline void wf_pin_init(wf_pull_pin_t *p) {
-    p->pull = WF_PIN_NONE;
+    p->used = 0;
     for (uint32_t i = 0; i < WF_PIN_UNLINK_SLOTS; ++i) {
         p->unlinking[i] = WF_PIN_NONE;
     }
@@ -46,21 +47,24 @@ static inline bool wf_pin_any_unlinking(const wf_pull_pin_t *p) {
 }
 
 static inline bool wf_pin_pull_held(const wf_pull_pin_t *p, uint32_t idx) {
-    return idx != WF_PIN_NONE && p->pull == idx;
+    for (uint32_t i = 0; i < p->used; ++i)
+        if (p->readers[i] == idx) return true;
+    return false;
 }
 
-/* false: idx==NONE, или уже unlinking, или pull занят ДРУГИМ сегментом */
 static inline bool wf_pin_pull_try(wf_pull_pin_t *p, uint32_t idx) {
-    if (idx == WF_PIN_NONE) return false;
-    if (wf_pin_is_unlinking(p, idx)) return false;
-    if (p->pull != WF_PIN_NONE && p->pull != idx) return false;
-    p->pull = idx;
+    if (idx == WF_PIN_NONE || wf_pin_is_unlinking(p, idx) ||
+        p->used >= sizeof(p->readers)/sizeof(p->readers[0])) return false;
+    p->readers[p->used++] = idx;
     return true;
 }
 
 static inline void wf_pin_pull_release(wf_pull_pin_t *p, uint32_t idx) {
-    if (idx != WF_PIN_NONE && p->pull == idx) {
-        p->pull = WF_PIN_NONE;
+    for (uint32_t i = 0; i < p->used; ++i) {
+        if (p->readers[i] == idx) {
+            p->readers[i] = p->readers[--p->used];
+            return;
+        }
     }
 }
 

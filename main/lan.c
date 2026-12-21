@@ -4,6 +4,7 @@
 #include "lan.h"
 #include "esp_event.h"
 #include "esp_eth.h"
+#include "esp_cpu.h"
 #include "esp_eth_netif_glue.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
@@ -21,12 +22,13 @@
 typedef struct {
     const char *state;
     bool link, ready;
+    int8_t mac_init_core;
     esp_err_t error;
     esp_netif_t *net;
     uint32_t transitions;
     struct {const char *state; uint32_t second;} history[LOG_N];
 } lan_state_t;
-static lan_state_t status={.state="off"};
+static lan_state_t status={.state="off",.mac_init_core=-1};
 static portMUX_TYPE mux=portMUX_INITIALIZER_UNLOCKED;
 static esp_eth_handle_t driver;
 
@@ -83,6 +85,7 @@ static void start(void *unused) {
     eth_w5500_config_t chip=ETH_W5500_DEFAULT_CONFIG(SPI3_HOST,&dev);
     chip.int_gpio_num=10;
     eth_mac_config_t mc=ETH_MAC_DEFAULT_CONFIG();
+    mc.flags |= ETH_MAC_FLAG_PIN_TO_CORE; // W5500 RX inherits the lan_start core.
     eth_phy_config_t pc=ETH_PHY_DEFAULT_CONFIG();
     pc.phy_addr=1;
     pc.reset_gpio_num=9;
@@ -97,6 +100,11 @@ static void start(void *unused) {
     TRY(spi_bus_initialize(SPI3_HOST,&bus,SPI_DMA_CH_AUTO));
     bus_ok=true;
     mac=esp_eth_mac_new_w5500(&chip,&mc);
+    if(mac){
+        portENTER_CRITICAL(&mux);
+        status.mac_init_core=(int8_t)esp_cpu_get_core_id();
+        portEXIT_CRITICAL(&mux);
+    }
     phy=esp_eth_phy_new_w5500(&pc);
     if(!mac||!phy){err=ESP_ERR_NO_MEM;goto fail;}
     esp_eth_config_t eth=ETH_DEFAULT_CONFIG(mac,phy);
@@ -139,7 +147,7 @@ fail:
 }
 void lan_init(void) {
     change("starting",false,false,ESP_OK);
-    if(xTaskCreate(start,"lan_start",6144,NULL,4,NULL)!=pdPASS)
+    if(xTaskCreatePinnedToCore(start,"lan_start",6144,NULL,4,NULL,1)!=pdPASS)
         change("error",false,false,ESP_ERR_NO_MEM);
 }
 
@@ -179,6 +187,7 @@ void lan_summary(cJSON *obj) {
     esp_netif_t *sta=esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
     esp_netif_t *active=esp_netif_get_default_netif();
     cJSON_AddStringToObject(obj,"eth_state",s.state);
+    cJSON_AddNumberToObject(obj,"eth_mac_init_core",s.mac_init_core);
     cJSON_AddBoolToObject(obj,"eth_link",s.link);
     cJSON_AddBoolToObject(obj,"eth_connected",s.ready);
     cJSON_AddStringToObject(obj,"eth_error",s.error?esp_err_to_name(s.error):"");

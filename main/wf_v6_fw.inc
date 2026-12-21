@@ -1,6 +1,6 @@
 /* wf_v6_fw.inc – included mid-file in spectrogram.c */
 
-typedef struct { uint32_t ts; uint16_t flags; uint16_t sat_ch; uint32_t sat_lost; float dose; } wf_row_meta_t; /* 16 B per ring row; dose = one value for segment and export */
+typedef struct { uint32_t ts; uint16_t flags; uint16_t sat_ch; uint32_t sat_lost; float dose; uint8_t dose_tag; } wf_row_meta_t; /* 20 B per ring row; dose = one value for segment and export */
 #define WF_ROW_META_DOSE 1
 static wf_row_meta_t *s_meta;            /* ring, parallel to s_ring (PSRAM) */
 static wf6_state_t    s_v6;              /* writer state (under FSLOCK) */

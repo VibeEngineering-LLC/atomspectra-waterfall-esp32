@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include <stdint.h>
+#include "usb_sd14.h"
 #include <stdbool.h>
 #include <time.h>
 #include "spectrum_epoch.h"   // D2 (K2): spec_epoch_t - пара счётчиков эпохи ответа версии 2
@@ -201,6 +202,13 @@ typedef struct {
     uint8_t  acq_intent;            // ACQ_INTENT_*: -sta/-sto шлюза; TCP-клиент → UNKNOWN
     uint32_t acq_resend_count;      // сколько раз сторож повторил -sta
     uint32_t last_acq_resend_ts_ms;
+    uint32_t sho_auto_count, sho_auto_errors; // automatic TX results, not replies
+    uint64_t sho_auto_tx_us, sho_auto_ack_us, sho_auto_hist_us, sho_auto_commit_us;
+    const char *sho_auto_state; // static string; temporal observations, not causality
+    uint32_t sho_last_ts_ms, sho_last_gap_ms; // most recent automatic attempt
+    uint32_t sho_last_commit_ms;              // observed in current CDC session
+    uint32_t sho_test_started_ms, sho_test_finished_ms, sho_test_hidden_commits, sho_test_sent_ms;
+    bool sho_test_active, sho_test_cancelled;
     // Tasks
     uint32_t drv_task_alive_ts_ms;  // hint через RX cb
     uint32_t conn_task_alive_ts_ms; // отметка из usb_connect_task
@@ -209,9 +217,12 @@ typedef struct {
     uint32_t dma_free_total;
     // Watermark
     uint32_t uptime_ms;
+    usb_sd14_diag_t rx14;
 } usb_diag_snapshot_t;
 
 void usb_host_cdc_diag_snapshot(usb_diag_snapshot_t *out);
+bool usb_host_cdc_sho_test_start(uint32_t *started_ms, uint32_t *duration_ms);
+size_t usb_host_cdc_sho_trace(uint64_t since, char *buf, size_t cap);
 
 // 1.2.37: мс с приёма последней гистограммы (CMD_HISTOGRAM) на момент вызова; -1 — ни одной с загрузки. Штамп и «сейчас» —
 // под тем же DIAG_LOCK, что у соседних геттеров (заголовок X-Hist-Age-Ms ответа /api/spectrum.json).

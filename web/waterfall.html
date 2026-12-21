@@ -149,8 +149,10 @@ nav a,nav span{ padding:12px 10px; }
 <button class="btn green" id="bStart"><span data-i18n="btn.start">&#9654; Старт</span></button>
 <button class="btn amber" id="bStop"><span data-i18n="btn.stop">&#9632; Стоп</span></button>
 <button class="btn red" id="bClear"><span data-i18n="btn.clear">&#128465; Очистить</span></button>
-<button class="btn" id="bExportN42"><span data-i18n="btn.export_n42">&#11015; Экспорт .n42</span></button>
-<button class="btn" id="bExportAswf"><span data-i18n="btn.export_aswf">&#11015; Экспорт .aswf</span></button>
+<button class="btn" id="bExportN42"><span data-i18n="btn.export_n42">⬇ microSD · N42</span></button>
+<button class="btn" id="bExportAswf"><span data-i18n="btn.export_aswf">⬇ Скачать ASWF8</span></button><button hidden class="btn" id="wfExportCancel"></button><span role="status" id="wfExportStatus"></span>
+<a id="wfLan" class="btn" style="display:none;text-decoration:none" rel="noopener" target="_blank"></a>
+<label class="lbl"><input type="checkbox" id="wfShow" checked> <span data-i18n="wf.show">Показывать спектрограмму</span></label>
 <!-- #REC-11-A1: FSA-стрим на диск деприкейтнут (был #REC-9; F5 терял данные).
      Запись теперь автономна на плате (сегменты на Flash); забор — внешним вьювером.
      Кнопка скрыта; JS оставлен спящим (срабатывает только по клику). -->
@@ -182,10 +184,10 @@ nav a,nav span{ padding:12px 10px; }
 <span class="ind" id="diskwrap" data-i18n-title="lbl.disk_title" title="Файл, в который идёт запись стрима (браузер показывает только имя, не путь к папке)" style="display:none"><span data-i18n="lbl.disk">&#128190; Диск:</span> <b id="disktxt">—</b></span>
 <span class="ind" id="segwrap" data-i18n-title="lbl.seg_title" title="Завершённые сегменты водопада на Flash платы (единица автономной записи и забора)"><span data-i18n="lbl.seg">&#128190; Сегменты</span> <b id="segtxt">0</b><span id="seglost" class="err" style="margin-left:6px;display:none"></span><span id="segevict" class="warn" style="margin-left:6px;display:none"></span></span>
 </div>
-<!-- 1.2.45: «Записи на флеше» — отдельной панелью ниже среза спектра (#recPanel) -->
+<!-- 1.2.45: «Записи · Flash и microSD» — отдельной панелью ниже среза спектра (#recPanel) -->
 </section>
 
-<section class="panel">
+<section class="panel" data-wf-plot>
 <div class="row">
 <label class="lbl"><span data-i18n="lbl.axis_x">Ось X</span> <select class="sel" id="axis"><option value="ch" data-i18n="opt.channels">каналы</option><option value="kev" data-i18n="opt.kev">кэВ</option></select></label>
 <label class="lbl"><span data-i18n="lbl.brightness">Яркость</span> <select class="sel" id="scale"><option value="log" data-i18n="opt.log">лог</option><option value="lin" data-i18n="opt.lin">лин</option></select></label>
@@ -199,7 +201,7 @@ nav a,nav span{ padding:12px 10px; }
 </div>
 </section>
 
-<section class="panel pad">
+<section class="panel pad" data-wf-plot>
 <div id="wfTimeRange" hidden>
 <label for="wfTimeSlide" data-i18n="time.window">Период просмотра</label>
 <button class="btn sm" id="wfTimeH1" data-i18n="time.h1">1 ч</button>
@@ -241,7 +243,7 @@ nav a,nav span{ padding:12px 10px; }
 <div id="wfEvents"></div>
 </section>
 
-<section class="panel">
+<section class="panel" data-wf-plot>
 <div class="row">
 <span class="lbl" style="color:#aeb6a8;font-weight:600" data-i18n="lbl.slice">Срез спектра</span>
 <span class="lbl" id="slcInfo" data-i18n="slc.live">live &middot; последняя строка</span>
@@ -256,7 +258,8 @@ nav a,nav span{ padding:12px 10px; }
 </section>
 
 <section class="panel pad" id="recPanel">
-<details class="help" open><summary data-i18n="seglist.title">Записи на флеше</summary>
+<details class="help" open><summary data-i18n="seglist.title">Записи · Flash и microSD</summary>
+<div class="row"><small id="wfArchiveNote" role="status"></small><button class="btn xs" id="wfRefreshArchive" data-i18n="archive.refresh">Обновить архив</button></div>
 <div id="segList">&mdash;</div></details>
 <details class="help" id="sdArchive" style="margin-top:14px"><summary><span data-i18n="sd.archive">Архив microSD</span> · <span id="sdArchiveStatus">—</span></summary>
 <div id="sdFiles" style="margin-top:8px"></div></details>
@@ -318,8 +321,9 @@ nav a,nav span{ padding:12px 10px; }
 var DICT={
  ru:{
   "title":"AtomSpectra · Водопад","device":"Прибор",
+  "wf.show":"Показывать спектрограмму",
   "nav.spectrum":"Спектр","nav.waterfall":"Водопад","nav.monitor":"Мониторинг","nav.saved":"Сохранённые","nav.system":"Система","nav.service":"Сервис",
-  "btn.start":"▶ Старт","btn.stop":"■ Стоп","btn.clear":"🗑 Очистить","btn.export_n42":"⬇ Экспорт .n42","btn.export_aswf":"⬇ Экспорт .aswf",
+  "btn.start":"▶ Старт","btn.stop":"■ Стоп","btn.clear":"🗑 Очистить","btn.export_n42":"⬇ microSD · N42","btn.export_aswf":"⬇ Скачать ASWF8",
   "btn.disk":"💾 Стрим на диск…","btn.disk_stop":"■ Стрим на диск (стоп)",
   "btn.disk_title":"Сохранять входящий стрим в .aswf-файл на диске ПК",
   "lbl.interval_s":"Интервал, с","btn.apply":"применить",
@@ -350,7 +354,7 @@ var DICT={
   "time.h1":"1 ч","time.h6":"6 ч","time.h24":"24 ч","time.h168":"7 д","time.h720":"30 д","time.h0":"Всё","time.window":"Период просмотра","time.less":"Увеличить период","time.more":"Приблизить по времени","time.prev":"Раньше","time.next":"Позже","rec.partial":"Период загружен не полностью","agg.label":"Шаг","agg.auto":"Авто","agg.raw":"Исходные","agg.actual":"Шаг %1 с","agg.limit":"Период ограничен %1 строками. Для полного периода выберите Авто или увеличьте шаг.","agg.10":"10 с","agg.30":"30 с","agg.60":"60 с","agg.300":"300 с","agg.900":"900 с","agg.3600":"3600 с","rec.lost":"строк без времени или экспозиции не показано: %1",
   "rec.mb":"МБ","rec.shown":"показана","rec.live":"⟲ к текущей записи","rec.live_title":"Вернуться к идущей записи: строки дочитываются по мере записи",
   "rec.start":"Начало","rec.dur":"Длительность","rec.step":"Шаг","rec.s":"с","rec.running":"идёт","rec.done":"завершена","rec.open":"открыть","rec.files":"файлы: %1","rec.cps":"имп/с","rec.gap":"разрыв","rec.last":"последняя строка ·","rec.fitbtn":"вся запись ⇄ подробно","rec.cbar_title":"Цветовая шкала: имп/с на канал","hud.rec":"запись","hud.avg":"строка экрана","log.rec_open":"запись %1: %2 строк",
-  "sd.archive":"Архив microSD","seglist.title":"Записи на флеше","seglist.start":"Начало","seglist.rows":"Строк","seglist.size":"Размер","seglist.state":"Состояние",
+  "archive.refresh":"Обновить архив","sd.archive":"Файлы microSD","seglist.title":"Записи · Flash и microSD","seglist.start":"Начало","seglist.rows":"Строк","seglist.size":"Размер","seglist.state":"Состояние",
   "seglist.kb":"КБ","seglist.open":"открыт (пишется)","seglist.closed":"закрыт","seglist.damaged":"не закрыт","seglist.dl":"Скачать","seglist.empty":"сегментов нет","seglist.err":"список недоступен",
   "log.disk_write_err":"диск: write err ","log.disk_start_fsa":"диск: запись начата → %1 (потоковая)",
   "log.disk_fsa_fail":"диск: FSA fail (%1), переключаюсь в режим ОЗУ-буфера",
@@ -358,7 +362,7 @@ var DICT={
   "log.disk_flush_err":"диск: flush err ","log.disk_done":"диск: запись завершена (%1 стр., %2 МБ) → %3",
   "log.disk_ckpt":"диск: контрольная точка #%1 — файл зафиксирован на диске (%2 стр., %3 МБ)",
   "log.disk_ckpt_err":"диск: ошибка контрольной точки ","log.disk_blob":"диск: blob скачан (%1 стр., %2 МБ) → %3","log.disk_close_err":"диск: close err ",
-  "log.cleared":"очищено","log.clear_err":"стереть не удалось","log.interval":"интервал = %1 с","log.export":"экспорт .n42 (ANSI N42.42)","log.export_aswf":"экспорт .aswf (ASWF v5)",
+  "log.cleared":"очищено","log.clear_err":"стереть не удалось","log.interval":"интервал = %1 с","log.export":"экспорт .n42 (ANSI N42.42)","log.export_aswf":"экспорт .aswf",
   "confirm.clear":"Стереть спектрограмму и все записанные сегменты на flash платы?",
   "confirm.clear_rec":"Идёт запись. Остановить запись и стереть всё записанное?",
   "confirm.ofl_need_persist":"Автоотправка шлёт только сегменты с Flash. Включить «хранить во Flash» сейчас?",
@@ -386,8 +390,9 @@ var DICT={
  },
  en:{
   "title":"AtomSpectra · Waterfall","device":"Device",
+  "wf.show":"Show spectrogram",
   "nav.spectrum":"Spectrum","nav.waterfall":"Waterfall","nav.monitor":"Monitoring","nav.saved":"Saved","nav.system":"System","nav.service":"Service",
-  "btn.start":"▶ Start","btn.stop":"■ Stop","btn.clear":"🗑 Clear","btn.export_n42":"⬇ Export .n42","btn.export_aswf":"⬇ Export .aswf",
+  "btn.start":"▶ Start","btn.stop":"■ Stop","btn.clear":"🗑 Clear","btn.export_n42":"⬇ microSD · N42","btn.export_aswf":"⬇ Скачать ASWF8",
   "btn.disk":"💾 Stream to disk…","btn.disk_stop":"■ Stream to disk (stop)",
   "btn.disk_title":"Save the incoming stream to an .aswf file on the PC disk",
   "lbl.interval_s":"Interval, s","btn.apply":"apply",
@@ -417,7 +422,7 @@ var DICT={
   "time.h1":"1 h","time.h6":"6 h","time.h24":"24 h","time.h168":"7 d","time.h720":"30 d","time.h0":"All","time.window":"Time window","time.less":"Zoom out in time","time.more":"Zoom in over time","time.prev":"Earlier","time.next":"Later","rec.partial":"Time window partially loaded","agg.label":"Step","agg.auto":"Auto","agg.raw":"Raw","agg.actual":"Step %1 s","agg.limit":"Window limited to %1 rows. Use Auto or increase the step for a longer period.","agg.10":"10 s","agg.30":"30 s","agg.60":"60 s","agg.300":"300 s","agg.900":"900 s","agg.3600":"3600 s","rec.lost":"rows without time or exposure not shown: %1",
   "rec.mb":"MB","rec.shown":"shown","rec.live":"⟲ back to the live record","rec.live_title":"Return to the running record: rows are read as they are written",
   "rec.start":"Start","rec.dur":"Duration","rec.step":"Step","rec.s":"s","rec.running":"running","rec.done":"finished","rec.open":"open","rec.files":"files: %1","rec.cps":"cps","rec.gap":"gap","rec.last":"last row ·","rec.fitbtn":"whole record ⇄ detailed","rec.cbar_title":"Colour scale: counts/s per channel","hud.rec":"record","hud.avg":"screen row","log.rec_open":"record %1: %2 rows",
-  "sd.archive":"microSD archive","seglist.title":"Records on flash","seglist.start":"Start","seglist.rows":"Rows","seglist.size":"Size","seglist.state":"State",
+  "archive.refresh":"Refresh archive","sd.archive":"microSD files","seglist.title":"Records · Flash and microSD","seglist.start":"Start","seglist.rows":"Rows","seglist.size":"Size","seglist.state":"State",
   "seglist.kb":"KB","seglist.open":"open (recording)","seglist.closed":"closed","seglist.damaged":"not closed","seglist.dl":"Download","seglist.empty":"no segments","seglist.err":"list unavailable",
   "log.backfill":"backfill: %1 rows, first #%2","log.backfill_err":"backfill err: ",
   "log.disk_write_err":"disk: write err ","log.disk_start_fsa":"disk: recording started → %1 (streaming)",
@@ -426,7 +431,7 @@ var DICT={
   "log.disk_flush_err":"disk: flush err ","log.disk_done":"disk: recording finished (%1 rows, %2 MB) → %3",
   "log.disk_ckpt":"disk: checkpoint #%1 — file committed to disk (%2 rows, %3 MB)",
   "log.disk_ckpt_err":"disk: checkpoint error ","log.disk_blob":"disk: blob downloaded (%1 rows, %2 MB) → %3","log.disk_close_err":"disk: close err ",
-  "log.cleared":"cleared","log.clear_err":"erase failed","log.interval":"interval = %1 s","log.export":"export .n42 (ANSI N42.42)","log.export_aswf":"export .aswf (ASWF v5)",
+  "log.cleared":"cleared","log.clear_err":"erase failed","log.interval":"interval = %1 s","log.export":"export .n42 (ANSI N42.42)","log.export_aswf":"export .aswf",
   "confirm.clear":"Erase the spectrogram and all recorded segments on the board flash?",
   "confirm.clear_rec":"Recording is active. Stop recording and erase everything?",
   "confirm.ofl_need_persist":"Auto-send only uploads Flash segments. Enable “store to Flash” now?",
@@ -812,6 +817,7 @@ function paintHeat(ctx,w,h,bottom){
  ctx.putImageData(img,0,0);
 }
 function draw(){
+ if(wfEnabled===false)return;
  fitWFHeight();   // #UI-4: подогнать высоту канваса под число строк
  drawSeq++;   // #AWF-UI-6 №2: версия кадра для кэша bitmap оверлея
  var lastIdx=baseIndex+rows.length-1;
@@ -1130,10 +1136,9 @@ function scheduleDraw(){
 
 async function backfill(){
  try{
-  var hf=window.heavyFetch||fetch;
-  if(recView)return;
-  if(!csrfToken)await loadCsrf();var ab=await(await hf.call(window,"/api/waterfall/window?rows=256",{headers:{"X-CSRF-Token":csrfToken}})).arrayBuffer();
-  if(ab.byteLength<20)return;
+  if(!wfEnabled||recView)return;
+  var run=wfStream,ab=await recFetchAb("/api/waterfall/window?rows=256");
+  if(run!==wfStream||recView||ab.byteLength<20)return;
   var dv=new DataView(ab);
   var mg=String.fromCharCode(dv.getUint8(0),dv.getUint8(1),dv.getUint8(2),dv.getUint8(3));
   if(mg!=="ASWW")return;
@@ -1150,16 +1155,27 @@ async function backfill(){
   lg(tfmt("log.backfill",nr,first));
   await backfillHistory(256-nr);   // 1.2.44: after reboot/OTA the ring is empty, older rows come from flash
   scheduleDraw();
- }catch(e){lg(t("log.backfill_err")+e);}
+ }catch(e){if(run===wfStream)lg(t("log.backfill_err")+e);}
 }
 
 var segListKey="";
 
-/* 1.2.45 «Одна запись»: вкладка показывает ОДНУ запись (список записей — wfrGroup), строки берутся с флеша порциями (wfFillSegment).
+/* 1.2.45 «Одна запись»: вкладка показывает ОДНУ запись (список записей — wfrGroup), история объединяет Flash и microSD (wfFillSegment).
    Строки экрана — ячейки сетки записи: сумма импульсов и сумма экспозиций, поэтому rowSec(li) даёт имп/с; null — разрыв. */
 var recList=[], recOpen=null, recG=null, recView=false, recFit=true, recFollow=true, recLoaded={}, recBusy=false, recGen=0, recSpan=0, recNormSlot={}, cbx=null, recErr="", recRetryAt=0;
 function recKey(r){return r&&r.segs.length?r.segs[0].idx:-1;}
-async function recFetchAb(u){var hf=window.heavyFetch||fetch;if(!csrfToken)await loadCsrf();var r=await hf.call(window,u,{headers:{"X-CSRF-Token":csrfToken}});if(!r.ok)throw new Error("HTTP "+r.status);return r.arrayBuffer();}
+var wfEnabled=true,wfStream=null,wfReady=false;
+async function recFetchAb(u){
+ const run=wfStream,hf=window.heavyFetch||fetch;
+ if(!run)throw Error("Plot disabled");
+ if(!csrfToken)await loadCsrf();
+ if(run!==wfStream)throw Error("Plot cancelled");
+ const r=await hf.call(window,u,{signal:run.signal,headers:{"X-CSRF-Token":csrfToken}});
+ if(!r.ok)throw Error("HTTP "+r.status);
+ const ab=await r.arrayBuffer();
+ if(run!==wfStream)throw Error("Plot cancelled");
+ return ab;
+}
 function recAddRows(a){for(var i=0;i<a.length;i++){var c=a[i].counts;if(c.length!==CH&&c.length>0){CH=c.length;chHiClamp();}wfrAdd(recG,a[i].end,a[i].dur,c);}}
 function recRebuild(){
  if(!recG)return;
@@ -1171,9 +1187,9 @@ function recRebuild(){
 }
 /* дочитать запись: каждый сегмент с позиции recLoaded[idx] (строк файла уже пройдено) до границы выбранного окна.
    Отказ (503, oom, обрыв) — запись помечена неполной (recErr, F6), повтор — segListMaybe не чаще раза в 10 с */
-// Cache only rows addressed by an ASWF7 identity and exact file position.
+// Cache only rows addressed by an ASWF identity and exact file position.
 // Missing, blocked or full IndexedDB must never prevent live viewing.
-var wfDbOpening;
+var wfDbOpening,wfCacheEpoch=0;
 function wfDb(){
  if(!wfDbOpening)wfDbOpening=new Promise(resolve=>{
   let done=false;
@@ -1189,8 +1205,98 @@ function wfDb(){
  return wfDbOpening;
 }
 function wfCacheKey(e,mode){
- if(e.format!==7||!/^([a-f0-9]{32})$/i.test(e.record_id||"")||e.fin_err||e.clean===false)return "";
- return [e.record_id,e.idx,e.session,e.first_seq,e.step,e.t_first,mode].join(":");
+ // Each board generates a fresh random 128-bit ID for each ASWF segment.
+ // Never persist a growing file or reuse its ordinal after clear/restart.
+ if((![7,8].includes(e.format)&&!e.archiveOnly)||e.finalized!==true||e.clean!==true||e.fin_err||
+    !/^[a-f0-9]{32}$/i.test(e.record_id||"")||/^0+$/.test(e.record_id))return "";
+ return ["sd7",e.record_id,e.idx,e.session,e.first_seq,e.step,e.t_first,e.t_last,e.rows,e.bytes,mode].join(":");
+}
+var wfFileDbOpening;
+function wfFileDb(){
+ if(!wfFileDbOpening)wfFileDbOpening=new Promise(resolve=>{
+  let done=false;
+  const end=db=>{if(done){if(db)db.close();return}done=true;resolve(db)};
+  try{
+   const req=indexedDB.open("aswf-files",1);
+   req.onupgradeneeded=()=>req.result.createObjectStore("rows",{keyPath:"id"}).createIndex("time","time");
+   req.onerror=req.onblocked=()=>end(null);
+   req.onsuccess=()=>{const db=req.result;db.onversionchange=()=>{db.close();wfFileDbOpening=null};end(db)};
+   setTimeout(()=>end(null),2000);
+  }catch(_){end(null)}
+ });
+ return wfFileDbOpening;
+}
+
+// Independent of the display range. Store only validated closed files.
+// At most 128 entries of 512 KiB (+ WFO footer). Cache failures are misses.
+function wfChecksum(ab){
+ let crc=-1;
+ for(const b of new Uint8Array(ab)){
+  crc^=b;
+  for(let i=0;i<8;i++)crc=(crc>>>1)^((crc&1)?0xedb88320:0);
+ }
+ return ~crc>>>0;
+}
+async function wfGetFile(id){
+ if(!id)return null;
+ try{
+  const db=await wfFileDb();if(!db)return null;
+  const r=await new Promise(resolve=>{
+   const q=db.transaction("rows").objectStore("rows").get(id);
+   q.onsuccess=()=>resolve(q.result);q.onerror=()=>resolve(null);
+   setTimeout(()=>resolve(null),500);
+  });
+  if(r&&r.ab instanceof ArrayBuffer&&r.ab.byteLength<=524292&&wfChecksum(r.ab)===r.crc)return r.ab;
+ }catch(_){}
+ return null;
+}
+async function wfPutFile(id,ab,epoch){
+ if(!id||ab.byteLength>524292)return;
+ try{
+  const db=await wfFileDb();if(!db||epoch!==wfCacheEpoch)return;
+  const tx=db.transaction("rows","readwrite"),store=tx.objectStore("rows");
+  const done=new Promise(resolve=>{
+   const timer=setTimeout(resolve,1500);
+   tx.oncomplete=tx.onabort=()=>{clearTimeout(timer);resolve()};
+  });
+  store.put({id,ab,crc:wfChecksum(ab),time:Date.now()});
+  const q=store.count();
+  q.onsuccess=()=>{
+   let n=q.result-128;
+   if(n>0){
+    const c=store.index("time").openKeyCursor();
+    c.onsuccess=()=>{if(c.result&&n-->0){store.delete(c.result.primaryKey);c.result.continue()}};
+   }
+  };
+  await done;
+ }catch(_){}
+}
+async function wfDropHistory(){
+ ++wfCacheEpoch;
+ try{(await wfFileDb())?.transaction("rows","readwrite").objectStore("rows").clear()}catch(_){}
+ try{(await wfDb())?.transaction("rows","readwrite").objectStore("rows").clear()}catch(_){}
+}
+// Keep sparse spectra as channel/count pairs. Dense payloads stay at 16 KiB.
+function wfPackRow(row){
+ const c=row.counts;
+ let n=0;
+ for(let i=0;i<c.length;i++)if(c[i]&&++n>=4096)return row;
+ const pairs=new Uint16Array(n*2);
+ for(let i=0,j=0;i<c.length;i++)if(c[i]){pairs[j++]=i;pairs[j++]=c[i]}
+ return {...row,counts:null,pairs};
+}
+function wfUnpackRow(row){
+ if(!row||!Number.isInteger(row.end)||!Number.isInteger(row.dur)||
+    !Number.isInteger(row.seq)||!Number.isInteger(row.session))throw Error("Invalid cache");
+ if(row.counts instanceof Uint16Array&&row.counts.length===8192)return row;
+ const p=row.pairs;
+ if(!(p instanceof Uint16Array)||p.length%2||p.length>=8192)throw Error("Invalid pairs");
+ const counts=new Uint16Array(8192);
+ for(let i=0;i<p.length;i+=2){
+  if(p[i]>=8192||(i&&p[i]<=p[i-2]))throw Error("Invalid channel");
+  counts[p[i]]=p[i+1];
+ }
+ return {...row,pairs:undefined,counts};
 }
 async function wfRead(key,offset,last){
  if(!key)return [];
@@ -1198,15 +1304,18 @@ async function wfRead(key,offset,last){
  try{return await new Promise(resolve=>{
   setTimeout(()=>resolve([]),300);
   const q=db.transaction("rows").objectStore("rows").getAll(IDBKeyRange.bound([key,offset],[key,last]),64);
-  q.onsuccess=()=>resolve(q.result);q.onerror=()=>resolve([]);
+  q.onsuccess=()=>{
+   try{for(const item of q.result)item.row=wfUnpackRow(item.row);resolve(q.result)}
+   catch(_){resolve([])}
+  };q.onerror=()=>resolve([]);
  })}catch(_){return []}
 }
 async function wfSave(key,offset,a){
  if(!key||!a.length)return;
- const db=await wfDb();if(!db)return;
+ const epoch=wfCacheEpoch,db=await wfDb();if(!db||epoch!==wfCacheEpoch)return;
  try{
   const tx=db.transaction("rows","readwrite"),s=tx.objectStore("rows"),time=Date.now();
-  for(const row of a){s.put({id:[key,offset],time,row});offset+=row.n??1;}
+  for(const row of a){s.put({id:[key,offset],time,row:wfPackRow(row)});offset+=row.n??1;}
   const q=s.count();
   q.onsuccess=()=>{let n=q.result-4096;if(n>0){
     const c=s.index("time").openKeyCursor();
@@ -1227,7 +1336,7 @@ function wfDecode(ab){
  const a=[];
  for(let p=12;p<ab.byteLength;){
   const source=agg?v.getUint32(p,true):1;
-  if(!source||source>128)throw Error("Bad ASWA size");
+  if(!source||source>256)throw Error("Bad ASWA size");
   if(agg)p+=4;
   const r={n:source,end:v.getUint32(p,true),dur:v.getUint32(p+4,true),session:v.getUint32(p+8,true),seq:v.getUint32(p+12,true),counts:new Uint16Array(ch)};
   const n=v.getUint16(p+16,true);p+=18;
@@ -1245,6 +1354,52 @@ function wfDecode(ab){
  }
  return a;
 }
+// A WFO8 preview is optional. Validate the whole file before painting or
+// persisting any packet. Bound both the input and expanded spectrum memory.
+function wfOverview(ab,e,grid,discover=false){
+ const bad=()=>{throw Error("Invalid WFO8")};
+ if(!ab||ab.byteLength<59||ab.byteLength>524292)bad();
+ const v=new DataView(ab),last=ab.byteLength-4,u=i=>v.getUint32(i,true);
+ if(v.getUint32(0)!==0x57464f38||u(4)!==grid.step||!grid.step||
+    (u(8)-grid.t0)%(12*grid.step)!==0||u(12)!==e.rows)bad();
+ for(let i=0;i<16;i++)if(v.getUint8(16+i)!==parseInt(e.record_id.slice(i*2,i*2+2),16))bad();
+ let crc=-1;
+ for(let i=0;i<last;i++){
+  crc^=v.getUint8(i);
+  for(let j=0;j<8;j++)crc=(crc>>>1)^((crc&1)?0xedb88320:0);
+ }
+ if((~crc>>>0)!==u(last))bad();
+ let p=32,total=0;
+ function read(){
+  let x=0;
+  for(let shift=0;shift<=14;shift+=7){
+   if(p>=last)bad();
+   const b=v.getUint8(p++);
+   if(shift===14&&b>3)bad();
+   x|=(b&127)<<shift;
+   if(b<128){if(shift&&!b)bad();return x}
+  }
+  bad();
+ }
+ const a=[];
+ while(p<last){
+  if(p+20>last||a.length>=1024)bad();
+  const n=u(p),end=u(p+4),dur=u(p+8),session=u(p+12),seq=u(p+16);
+  p+=20;
+  const prev=a[a.length-1];
+  if(!n||n>12||total+n>e.rows||!dur||session!==e.session||
+     end<e.t_first||end>e.t_last||(prev?end<=prev.end||seq!==((prev.seq+prev.n)>>>0):seq!==e.first_seq))bad();
+  const counts=new Uint16Array(8192);
+  for(let i=0;i<8192;){
+   const x=read();
+   if(x)counts[i++]=x;
+   else{const run=read();if(!run||i+run>8192)bad();i+=run}
+  }
+  a.push({n,end,dur,session,seq,counts});total+=n;
+ }
+ if(!total||total!==e.rows||(!discover&&a[a.length-1].end!==e.t_last))bad();
+ return a;
+}
 /* Zoom bounds are half-open, in nominal row slots, anchored to the record.
    For a record without valid UTC they refer to row ordinals. */
 function wfLength(r){
@@ -1257,7 +1412,15 @@ try{const v=localStorage.getItem("aswf-step");if(wfSteps.includes(v))wfStepMode=
 function wfRange(r,width,start){
  const total=wfLength(r),want=Math.max(1,Math.min(total,width||total));
  const target=wfStepMode==="auto"?Math.ceil(want/360):wfStepMode==="raw"?1:Math.ceil(+wfStepMode/r.step);
- const k=Math.max(1,Math.min(Math.floor(604800/r.step),target));
+ // Keep the cache grid stable while long recordings grow. For 5 s
+ // rows this includes 60, 120, 180, 240, 300 and 600 s.
+ let bucket=target;
+ if(wfStepMode==="auto" && target>12){
+  let scale=1;
+  while(target>120*scale)scale*=10;
+  bucket=scale*[24,36,48,60,96,120].find(v=>v*scale>=target);
+ }
+ const k=Math.max(1,Math.min(Math.floor(604800/r.step),bucket));
  const n=Math.min(want,k*WFR_BASE_CAP);
  const a=Math.max(0,Math.min(total-n,start==null?total-n:Math.round(start)));
  const origin=r.notime?0:wfrStart(r);
@@ -1350,8 +1513,10 @@ async function wfBound(e,grid,t){
   const hit=await wfRead(key,mid,mid);
   if(grid!==recG)return 0;
   let row=hit.length?hit[0].row:null;
+  if(!row&&e.archiveOnly)row=(await wfSdRaw(e,grid)).rows[mid];
   if(!row){
    const a=wfDecode(await recFetchAb("/api/waterfall/history?seg="+e.idx+"&skip="+mid+"&rows=1&pack=1"));
+   if(grid!==recG)return 0;
    if(a.length!==1)throw Error("History boundary unavailable");
    wfSave(key,mid,a);row=a[0];
   }
@@ -1379,16 +1544,40 @@ async function wfFillSegment(e,grid,first,limit){
   let a=[],consumed=0;
   for(const item of saved){
    const row=item.row,n=row?.n??1;
-   if(item.id[1]!==at+consumed||!Number.isInteger(n)||n<1||n>(agg?128:1)||
+   if(item.id[1]!==at+consumed||!Number.isInteger(n)||n<1||n>(agg?256:1)||
       at+consumed+n>limit||!(row?.counts instanceof Uint16Array)||row.counts.length!==8192)break;
    a.push(row);consumed+=n;
   }
   if(grid!==recG||!recView)return got;
+  if(!saved.length&&agg&&key&&!at&&limit===e.rows&&e.bytes>0&&
+     e.step===grid.step&&grid.span%(12*grid.step)===0){
+   try{
+    const id=wfCacheKey(e,"WFO8"),epoch=wfCacheEpoch;
+    const cached=await wfGetFile(id);
+    if(grid!==recG||!recView)return got;
+    const ab=cached||await recFetchAb(e.archiveOnly?wfSdPreview(e):"/api/storage?action=overview&name="+e.idx);
+    if(grid!==recG||!recView)return got;
+    a=wfOverview(ab,e,grid);
+    if(!cached)wfPutFile(id,ab,epoch);
+    consumed=e.rows;
+    wfSave(key,0,a);
+   }catch(_){
+    if(grid!==recG||!recView)return got;
+    // Missing SD, incompatible phase or invalid data: use Flash below.
+   }
+  }
+  if(!a.length&&e.archiveOnly){
+   const source=await wfSdRaw(e,grid);
+   if(grid!==recG||!recView)return got;
+   a=source.rows.slice(at,Math.min(limit,at+64)).map(wfSdRow);
+   if(!a.length)throw Error("ASWF incomplete");
+   consumed=a.length;
+  }
   if(!a.length){
-   let want=Math.min(agg?128:(!rows.length?8:64),limit-at);
+   let want=Math.min(agg?(grid.span>=4*grid.step?256:128):(!rows.length?8:64),limit-at);
    if(saved.length&&saved[0].id[1]>at)want=Math.min(want,saved[0].id[1]-at);
    let url="/api/waterfall/history?seg="+e.idx+"&skip="+at+"&rows="+want+"&pack=1";
-   if(agg)url+="&agg="+grid.span+"&origin="+grid.t0+"&step="+grid.step;
+   if(agg)url+="&wide=1&agg="+grid.span+"&origin="+grid.t0+"&step="+grid.step;
    const ab=await recFetchAb(url);
    if(grid!==recG||!recView)return got;
    if((new DataView(ab).getUint32(0,false)===0x41535741)!==agg)throw Error("Unexpected history format");
@@ -1409,7 +1598,7 @@ async function wfFillSegment(e,grid,first,limit){
   }
   recAddRows(a);
   at+=consumed;recLoaded[e.idx]=at;got+=consumed;
-  if(!rows.length||(performance.now()-wfLastPaint)>200){recRebuild();wfLastPaint=performance.now()}
+  if(!rows.length||(performance.now()-wfLastPaint)>(agg?1200:200)){recRebuild();wfLastPaint=performance.now()}
  }
  return got;
 }
@@ -1441,7 +1630,7 @@ async function recFill(r){
 }
 function wfResetEvents(aggregated=false){try{window.wfEvents?.reset({aggregated})}catch(err){console.warn(err)}}
 async function recOpenRec(r,width,start=null){
- if(!r||r.legacy)return;
+ if(!wfEnabled||!r||r.legacy)return;
  if(width===undefined)width=r.step===5?720:WFHd;
  clearTimeout(wfRangeTimer);
  const p=wfRange(r,width,start);p.width=width;
@@ -1523,10 +1712,178 @@ function drawCbar(){
  cbx.fillText(t("rec.cps"),2,7);
  for(var k=0;k<=4;k++){var tt=k/4,y2=Math.round(bot-tt*bh);cbx.fillRect(14,y2,3,1);cbx.fillText(wfNormFmt(wfBrightInv(tt,gfac,normMax,scaleMode)),19,y2);}
 }
+// Archive index is separate from the volatile Flash registry. Never infer a
+// closed file from its ordinal alone, including after a restart or reset.
+var wfCatalog={files:[],until:0,signature:""},wfMeta=new Map();
+function wfDoseFile(box,name,ready){
+ if(ready!==true||!name?.endsWith(".aswf"))return;
+ const csv=recEl("a","btn xs","↓ H*(10) CSV");
+ csv.download=name+".dose.csv";
+ csv.href="/api/storage?name="+encodeURIComponent(csv.download);
+ csv.title=csv.download;
+ box.appendChild(csv);
+}
+function wfSdUrl(e){return "/api/storage?name="+encodeURIComponent(e.sd)}
+function wfSdPreview(e){return "/api/storage?action=overview&name="+encodeURIComponent(e.sd||e.idx)}
+function wfSdKey(e){return e.sd+":"+e.bytes}
+function wfSdParse(e,ab){
+ const rows=[];
+ // Validate the complete native file before exposing any of its rows.
+ wfStitch7(row=>rows.push(row)).add(e,ab);
+ let first=0,last=0,step=0,candidate=0,nominal=0;
+ for(const r of rows){
+  r.end=Number(r.endTicks/10000000n);r.dur=Number(r.durationUs/1000000n);
+  if(r.end<0)r.end=0;
+  if(!first&&r.end)first=r.end;
+  last=Math.max(last,r.end);
+  if(r.seq&&r.dur){
+   if(r.dur===candidate)step=r.dur;
+   if(!nominal)nominal=r.dur;
+   candidate=r.dur;
+  }else candidate=0;
+ }
+ return {rows,meta:{format:rows[0].major,record_id:rows[0].meta.record_id,first_seq:rows[0].seq,rows:rows.length,
+  step:step||nominal||rows[0].dur,t_first:first,t_last:last}};
+}
+async function wfSdRaw(e,grid){
+ if(grid?.rawFile===e.sd)return grid.rawSource;
+ const epoch=wfCacheEpoch,id=wfSdUrl(e)+":"+e.bytes+":"+(e.record_id||"");
+ const saved=await wfGetFile(id)||e.record_id&&await wfGetFile(wfSdUrl(e)+":"+e.bytes+":"),ab=saved||await recFetchAb(wfSdUrl(e));
+ const data=wfSdParse(e,ab);
+ if(!saved)wfPutFile(id,ab,epoch);
+ if(grid){grid.rawFile=e.sd;grid.rawSource=data}
+ return data;
+}
+function wfSdRow(r){
+ const counts=new Uint16Array(8192);
+ let at=0;
+ wfUnpack7(r.payload,r.codec,r.channels,x=>{
+  if(x>65535||at>=8192)throw Error("ASWF range");
+  counts[at++]=x;
+ },n=>{at+=n});
+ if(at!==8192)throw Error("ASWF length");
+ return {counts,n:1,end:r.end,dur:r.dur,session:r.session,seq:r.seq};
+}
+async function wfSdMeta(e,stamp){
+ const epoch=wfCacheEpoch;
+ try{
+  const ab=await recFetchAb(wfSdPreview(e)),v=new DataView(ab),u=i=>v.getUint32(i,true);
+  const step=u(4),t_first=Date.UTC(+stamp.slice(0,4),+stamp.slice(4,6)-1,+stamp.slice(6,8),+stamp.slice(9,11),+stamp.slice(11,13),+stamp.slice(13))/1000;
+  if(!step||step>50400||!(t_first>0))throw Error("WFO8 time");
+  const record_id=Array.from(new Uint8Array(ab,16,16),x=>x.toString(16).padStart(2,"0")).join("");
+  const m={record_id,step,t_first,t_last:0xffffffff,first_seq:u(48),rows:u(12)};
+  const packets=wfOverview(ab,{...e,...m},{step,t0:u(8)},true);
+  m.t_last=packets[packets.length-1].end;
+  await wfPutFile(wfCacheKey({...e,...m,archiveOnly:true,clean:true},"WFO8"),ab,epoch);
+  return m;
+ }catch(err){
+  if(err.name==="AbortError"||!wfStream)throw err;
+  return (await wfSdRaw(e,null)).meta;
+ }
+}
+function wfArchiveNote(text){
+ const box=document.getElementById("wfArchiveNote");
+ if(box)box.textContent=text;
+}
+async function wfCatalogRead(run,signature){
+ const files=[];
+ let offset=0;
+ for(;;){
+  const res=await fetch("/api/storage?action=segments&offset="+offset,{cache:"no-store",signal:run.signal});
+  if(!res.ok)throw Error("HTTP "+res.status);
+  const p=await res.json();
+  if(!p.ok||p.state!=="ready"||!Array.isArray(p.files))throw Error(p.state||"microSD");
+  files.push(...p.files);
+  if(p.next==null)break;
+  if(!Number.isSafeInteger(p.next)||p.next<=offset)throw Error("microSD pagination");
+  offset=p.next;
+ }
+ return {files,until:Date.now()+60000,signature};
+}
+async function wfUnified(flash,run){
+ const en=LANG==="en",index=new Map(),extra=[];
+ for(const e of flash)index.set(e.session+":"+e.idx,e);
+ const signature=flash.length+":"+flash[0]?.record_id+":"+flash.at(-1)?.record_id+":"+flash.at(-1)?.finalized;
+ const epoch=wfCacheEpoch;
+ let changed=false;
+ if(wfCatalog.signature!==signature||Date.now()>=wfCatalog.until){
+  try{
+   const catalog=await wfCatalogRead(run,signature);
+   if(run!==wfStream)return flash;
+   wfCatalog=catalog;
+   if(!wfMeta.size){
+    try{
+     const packed=await wfGetFile("archive-index-12");
+     if(packed&&run===wfStream)wfMeta=new Map(JSON.parse(new TextDecoder().decode(packed)));
+    }catch(_){}
+   }
+   if(epoch!==wfCacheEpoch||run!==wfStream)return flash;
+  }catch(err){
+   if(run!==wfStream)return flash;
+   wfCatalog={files:[],until:Date.now()+15000,signature,error:true};
+  }
+ }
+ if(wfCatalog.error){
+  wfArchiveNote(en?"microSD unavailable · Flash only":"microSD недоступна · только Flash");
+  return flash;
+ }
+ let bad=0;
+ const keep=new Map();
+ for(const f of wfCatalog.files){
+  const m=/^WF_(\d{8}_\d{6})_S(\d{10})_[a-fA-F0-9]{8}_seg_(\d{10})\.aswf$/.exec(f.name);
+  if(!m||!(f.bytes>=130)){bad++;continue}
+  const session=+m[2],idx=+m[3],key=session+":"+idx,known=index.get(key);
+  const e={idx,session,sd:f.name,name:f.name,bytes:f.bytes,finalized:true,dose_csv:f.dose_csv===true};
+  const id=wfSdKey(e);
+  if(known){
+   if(known.finalized&&(known.bytes===e.bytes || (known.format===7 && e.bytes===known.bytes+8*known.rows))&&known.clean&&known.record_id){
+    known.sd=e.sd;known.dose_csv=e.dose_csv;
+    const {record_id,first_seq,rows,step,t_first,t_last}=known;
+    if(wfMeta.get(id)?.record_id!==record_id)changed=true;
+    keep.set(id,{record_id,first_seq,rows,step,t_first,t_last});
+   }else if(known.finalized)bad++;
+   continue;
+  }
+  try{
+   let meta=wfMeta.get(id);
+   if(!meta){
+    wfArchiveNote((en?"Indexing microSD · ":"Читаю архив microSD · ")+idx);
+    meta=await wfSdMeta(e,m[1]);changed=true;
+   }
+   if(run!==wfStream)return flash;
+   keep.set(id,meta);
+   Object.assign(e,meta,{clean:true,archiveOnly:true});
+   extra.push(e);index.set(key,e);
+  }catch(err){if(run!==wfStream)return flash;bad++}
+ }
+ if(epoch!==wfCacheEpoch||run!==wfStream)return flash;
+ // Reuse metadata only for files confirmed by the current card listing.
+ if(changed||keep.size!==wfMeta.size){
+  const entries=[...keep].slice(-1800);
+  wfPutFile("archive-index-12",new TextEncoder().encode(JSON.stringify(entries)).buffer,epoch);
+ }
+ wfMeta=keep;
+ if(bad)wfCatalog.until=Math.min(wfCatalog.until,Date.now()+15000);
+ wfArchiveNote("microSD · "+wfCatalog.files.length+(en?" files · SD only ":" файлов · только на карте ")+extra.length+
+   (bad?(en?" · unavailable ":" · недоступно ")+bad:""));
+ return flash.concat(extra);
+}
+
+var wfListing=null;
 async function loadSegList(){
+ const run=wfStream;
+ if(run&&wfListing===run)return;
+ wfListing=run;
+ try{await wfLoadRecords()}finally{if(wfListing===run)wfListing=null}
+}
+async function wfLoadRecords(){
   var box=document.getElementById("segList"); if(!box)return;
-  var a;
-  try{var r=await fetch("/api/waterfall/segments");a=await r.json();}catch(_e){segListKey="";box.textContent=t("seglist.err");return;}
+  var a,epoch=wfCacheEpoch,run=wfStream;
+  try{var r=await fetch("/api/waterfall/segments",{cache:"no-store"});a=await r.json();if(!r.ok||!Array.isArray(a))throw Error("Segments");}catch(_e){segListKey="";box.textContent=t("seglist.err");return;}
+  if(epoch!==wfCacheEpoch||run!==wfStream)return;
+  if(wfEnabled&&run)a=await wfUnified(a,run);
+  else if(typeof wfArchiveNote==='function')wfArchiveNote('');
+  if(epoch!==wfCacheEpoch||run!==wfStream)return;
   recList=wfrGroup(a);
   var cur=recList.length?recList[recList.length-1]:null,same=null;
   if(recOpen)for(var i=0;i<recList.length;i++)if(wfrSame(recList[i],recOpen)){same=recList[i];break;}
@@ -1555,13 +1912,15 @@ var recFilesOpen={};   // раскрытые «файлы» по ключу за
    const a=await r.json();
    if(a.state!=="ready"||!Array.isArray(a.files))throw Error(a.state);
    pos=offset;box.replaceChildren();
+   const info=recEl("a","mut",en?"H*(10) CSV · Processing status and curve settings ↗":"CSV H*(10) · Состояние обработки и выбор кривой ↗");
+   info.href="/system#storage";info.target="_blank";info.rel="noopener";box.append(info);
    function button(text,n){const b=recEl("button","btn xs",text);b.onclick=()=>show(n);box.appendChild(b)}
-   if(!a.files.length)box.textContent=en?"No closed segments yet. ":"Закрытых сегментов пока нет. ";
+   if(!a.files.length)box.append(recEl("div","mut",en?"No closed segments yet.":"Закрытых сегментов пока нет."));
    for(const f of a.files){
     const line=recEl("div","row"),link=recEl("a","btn xs",en?"Download":"Скачать");
     link.href="/api/storage?name="+encodeURIComponent(f.name);link.download=f.name;
     const label=recEl("span","",f.name);label.style.overflowWrap="anywhere";
-    line.append(label,recSize(f.bytes),link);box.append(line);
+    line.append(label,recSize(f.bytes),link);wfDoseFile(line,f.name,f.dose_csv);box.append(line);
    }
    if(pos)button(en?"Previous":"Назад",Math.max(0,pos-24));
    if(a.next!=null)button(en?"Next":"Далее",a.next);
@@ -1583,16 +1942,20 @@ function recRender(){
   var on=wfrSame(r,recOpen),k=recKey(r),tr=recEl("tr","rec-row"+(on?" on":""));
   [[r.legacy||r.notime?"—":recShortDate(wfrStart(r)),"rc-start"],[r.legacy?"—":wfrDur(r.notime?r.rows*r.step:r.t_last-wfrStart(r)),"num"],[r.legacy?"—":r.step+" "+t("rec.s"),"num"],[String(r.rows),"num"],[recSize(r.bytes),"num"]].forEach(function(c){tr.appendChild(recEl("td",c[1],c[0]));});
   var st=recEl("td");st.appendChild(recEl("span","badge "+(r.running?"run":"done"),r.running?t("rec.running"):t("rec.done")));tr.appendChild(st);
+  const media=new Set(r.segs.map(e=>e.archiveOnly?"microSD":"Flash"));
+  if(r.segs.some(e=>e.sd))media.add("microSD");
+  st.appendChild(recEl("span","rc-dim"," · "+[...media].join(" + ")));
   var act=recEl("td","rc-act");
-  if(!r.legacy){if(on)act.appendChild(recEl("span","badge on",t("rec.shown")));else{var b=recEl("button","btn xs",t("rec.open"));b.onclick=function(){recFollow=(r===last);recOpenRec(r);};act.appendChild(b);}}
+  if(wfEnabled&&!r.legacy){if(on)act.appendChild(recEl("span","badge on",t("rec.shown")));else{var b=recEl("button","btn xs",t("rec.open"));b.onclick=function(){recFollow=(r===last);recOpenRec(r);};act.appendChild(b);}}
   var fb=recEl("button","btn xs link",tfmt("rec.files",r.segs.length)+(recFilesOpen[k]?" ▾":" ▸"));fb.setAttribute("aria-expanded",recFilesOpen[k]?"true":"false");fb.onclick=function(){recFilesOpen[k]=!recFilesOpen[k];recRender();};act.appendChild(fb);
   tr.appendChild(act);tb.appendChild(tr);
   if(recFilesOpen[k])r.segs.forEach(function(e){
-   var fr=recEl("tr","rec-file"+(on?" on":"")),nm=recEl("td","rc-fname",e.name);nm.colSpan=3;fr.appendChild(nm);
+   var fr=recEl("tr","rec-file"+(on?" on":"")),nm=recEl("td","rc-fname",(e.archiveOnly?"microSD":e.sd?"Flash + microSD":"Flash")+" · "+e.name);nm.colSpan=3;fr.appendChild(nm);
    fr.appendChild(recEl("td","num",String(e.rows)));fr.appendChild(recEl("td","num",recSize(e.bytes)));
    var fa=recEl("td","rc-act");fa.colSpan=2;
-   if(e.finalized){var bd=recEl("button","btn xs",t("seglist.dl"));bd.onclick=function(){window.heavyDownload("/api/waterfall/segment?name="+encodeURIComponent(e.name),e.name).catch(function(err){lg(String(err));});};fa.appendChild(bd);}
+   if(e.finalized){var bd=recEl("button","btn xs",t("seglist.dl"));bd.onclick=function(){window.heavyDownload(e.sd?wfSdUrl(e):"/api/waterfall/segment?name="+encodeURIComponent(e.name),e.name).catch(function(err){lg(String(err));});};fa.appendChild(bd);}
    else fa.appendChild(recEl("span","rc-dim",t("seglist.open")));
+   if(e.finalized)wfDoseFile(fa,e.sd,e.dose_csv);
    fr.appendChild(fa);tb.appendChild(fr);
   });
  });
@@ -1610,19 +1973,15 @@ document.getElementById("bRecFit").onclick=function(){if(recG)wfSelectRange(recG
 function segListMaybe(s){
   var k=(s.total_rows||0)+"/"+(s.flash_rows||0)+"/"+(s.seg_count||0);
   if(k===segListKey&&recOpen&&!recBusy&&Date.now()>recRetryAt&&recErr){ recRetryAt=Date.now()+10000; loadSegList(); return; }   // F6: недочитанная запись — повтор не чаще раза в 10 с
-  if(k!==segListKey&&!recBusy){segListKey=k;return loadSegList()}
+  if((k!==segListKey||(wfEnabled&&Date.now()>=wfCatalog.until))&&!recBusy&&!wfListing){segListKey=k;return loadSegList()}
 }
 
 async function backfillHistory(want){
   if(!(want>0))return 0;
   try{
-    var hf=window.heavyFetch||fetch;
-    if(!csrfToken)await loadCsrf();
-    var r=await hf.call(window,"/api/waterfall/history?rows="+want,{headers:{"X-CSRF-Token":csrfToken}});
-    if(!r.ok)return 0;
-    if(recView)return 0;   // 1.2.45: открыта запись — история кольца не нужна
-    var ab=await r.arrayBuffer();
-    if(ab.byteLength<12)return 0;
+    if(!wfEnabled||recView)return 0;
+    var run=wfStream,ab=await recFetchAb("/api/waterfall/history?rows="+want);
+    if(run!==wfStream||recView||ab.byteLength<12)return 0;
     var dv=new DataView(ab);
     // verify 4-char magic
     var magic=String.fromCharCode(dv.getUint8(0),dv.getUint8(1),dv.getUint8(2),dv.getUint8(3));
@@ -1652,16 +2011,61 @@ async function backfillHistory(want){
     scheduleDraw();
     return hr.length;
   }catch(e){
-    lg(t("log.history_err")+e);
+    if(run===wfStream)lg(t("log.history_err")+e);
     return 0;
   }
 }
+// Plot requests share one cancellation scope, independent of recording,
+// status polling, segment listings and explicit downloads.
+async function wfResumePlot(){
+ const run=wfStream;
+ if(!run)return;
+ if(!recView)await backfill();
+ if(run===wfStream)connectWS();
+}
+async function wfSetPlot(enabled){
+ wfEnabled=enabled;
+ for(const panel of document.querySelectorAll("[data-wf-plot]"))panel.hidden=!enabled;
+ if(enabled){
+  if(wfStream)return;
+  const run=wfStream=new AbortController();
+  if(!wfReady)return;
+  draw();segListKey="";
+  await loadSegList();
+  if(run===wfStream)await wfResumePlot();
+  return;
+ }
+ const old=wfStream;wfStream=null;
+ clearTimeout(wsTimer);clearTimeout(wfRangeTimer);
+ if(ws){
+  ws.onopen=ws.onmessage=ws.onclose=ws.onerror=null;
+  try{ws.close()}catch(_){}
+  ws=null;
+ }
+ recG=null;recView=false;recOpen=null;recFollow=true;recBusy=false;recLoaded={};recErr="";
+ old?.abort();
+ segListKey="";clearRows();wfResetEvents();wfUpdateRange();recRender();
+}
+function wfBindPlot(){
+ const refresh=document.getElementById("wfRefreshArchive");
+ if(refresh)refresh.onclick=()=>{wfCatalog.until=0;segListKey="";return loadSegList()};
+ const cb=document.getElementById("wfShow");
+ try{cb.checked=localStorage.getItem("aswf-show")!=="0"}catch(_){cb.checked=true}
+ cb.onchange=()=>{
+  try{localStorage.setItem("aswf-show",cb.checked?"1":"0")}catch(_){}
+  return wfSetPlot(cb.checked);
+ };
+ wfSetPlot(cb.checked);
+}
 function connectWS(){
+ if(!wfStream||ws)return;
  var proto=location.protocol==="https:"?"wss:":"ws:";
  ws=new WebSocket(proto+"//"+location.host+"/ws/waterfall");
+ const socket=ws;
  ws.binaryType="arraybuffer";
  ws.onopen=function(){lg(t("log.ws_open"));};   // #REC-7: WS-onopen не трогает #state (это индикатор записи)
  ws.onmessage=function(ev){
+  if(socket!==ws)return;
   if(typeof ev.data==="string"){
    try{var h=JSON.parse(ev.data);if(h.channels){CH=h.channels;chHiClamp();}if(h.interval_sec)intervalSec=h.interval_sec;
     if(calibIsSet(h)){calib=h.calibration;drawAxis();}else if(h.calibration){calib=null;drawAxis();}if(h.serial){serial=h.serial;document.getElementById("device-chip").textContent=h.serial;}}catch(e){}
@@ -1682,9 +2086,9 @@ function connectWS(){
   }
   scheduleDraw();
  };
- ws.onclose=function(){lg(t("log.ws_closed"));   // #REC-7: WS-onclose не трогает #state (это индикатор записи)
+ ws.onclose=function(){if(socket!==ws)return;ws=null;lg(t("log.ws_closed"));   // #REC-7: WS-onclose не трогает #state (это индикатор записи)
   clearTimeout(wsTimer);wsTimer=setTimeout(connectWS,2000);};
- ws.onerror=function(){try{ws.close();}catch(e){}};
+ ws.onerror=function(){try{socket.close();}catch(e){}};
 }
 
 function chHiClamp(){
@@ -1788,9 +2192,18 @@ function tickRecTime(){
  el.style.color=(wfStat&&wfStat.recording)?"var(--accent)":"#f0c45a";
 }
 
+function wfLanLink(d){
+ const a=document.getElementById("wfLan"),ip=d.eth_ip;
+ if(!a)return;
+ const show=d.eth_connected&&ip&&ip!==location.hostname&&/^([0-9]{1,3}\.){3}[0-9]{1,3}$/.test(ip)&&ip.split(".").every(v=>Number(v)<256)&&ip!=="0.0.0.0";
+ a.style.display=show?"inline-flex":"none";
+ if(show){a.href="http://"+ip+"/waterfall";a.textContent=LANG==="en"?"Open via LAN ↗":"Открыть по LAN ↗"}
+ else a.removeAttribute("href");
+}
 async function refreshSystem(){
  if(!wfStat)return;
  try{var d=await(await fetch("/api/system")).json();
+  wfLanLink(d);
   if(window.showSDUsage)showSDUsage(d,false);
   if(!wfStat.persist)return;
   var t=d.flash_total||0,u=d.flash_used||0;
@@ -2050,7 +2463,7 @@ async function saveOffload(){
 
 document.getElementById("bStart").onclick=async function(){var r=await postJson("/api/waterfall/start");if(!r.ok)lg("start: HTTP "+r.status);refreshStatus();};
 document.getElementById("bStop").onclick=async function(){var r=await postJson("/api/waterfall/stop");if(!r.ok)lg("stop: HTTP "+r.status);refreshStatus();};
-function wfClearDone(){wfResetEvents();clearTimeout(wfRangeTimer);recBusy=false;recOpen=null;recG=null;wfUpdateRange();recView=false;recFollow=true;recList=[];recLoaded={};clearRows();
+function wfClearDone(){wfCatalog.until=0;wfMeta.clear();wfDropHistory();segListKey="";wfResetEvents();clearTimeout(wfRangeTimer);recBusy=false;recOpen=null;recG=null;wfUpdateRange();recView=false;recFollow=true;recList=[];recLoaded={};clearRows();
 draw();refreshStatus();lg(t("log.cleared"));}
 document.getElementById("bClear").onclick=async function(){
  if(!confirm(t("confirm.clear")))return;
@@ -2113,19 +2526,382 @@ if(oflEnEl)oflEnEl.onchange=async function(){
   if(!(await enablePersistNow())){el.checked=false;oflSetMsg(t("ofl.err_persist"),"err");}
  }catch(e){el.checked=false;oflSetMsg(t("ofl.err_persist"),"err");}
 };
-/* #PERF-2: как и шесть ручек экспорта спектра — через heavyDownload: он
-   проверяет r.ok (иначе тело ошибки 404 «no waterfall data» легло бы на диск
-   под именем файла), берёт имя из Content-Disposition (иначе теряется
-   пользовательский префикс #FW-42) и снимает object URL. */
-document.getElementById("bExportN42").onclick=function(){
- heavyDownload("/api/waterfall/export.n42","waterfall.n42")
-  .then(function(){lg(t("log.export"));}).catch(function(e){lg(String(e));});
-};
-document.getElementById("bExportAswf").onclick=function(){
- heavyDownload("/api/waterfall/export.aswf","waterfall.aswf")
-  .then(function(){lg(t("log.export_aswf"));}).catch(function(e){lg(String(e));});
-};
+// Native mask 31 segments -> indexed ASWF 7.1 or 8.1 (mask 1).
+// Layout: wf_v7_read.h, aswf7_make_state, SDK python/aswf/writer.py.
+function wfStitch7(onRow){
+ const table=new Uint32Array(256);
+ for(let i=0;i<256;i++){
+  let x=i;
+  for(let j=0;j<8;j++)x=(x>>>1)^((x&1)?0xedb88320:0);
+  table[i]=x;
+ }
+ function crc(b,p,end,seed=0){
+  let x=~seed;
+  for(;p<end;p++)x=(x>>>8)^table[(x^b[p])&255];
+  return ~x>>>0;
+ }
+ function check(ok,reason){if(!ok)throw Error("ASWF: "+reason)}
+ const parts=[],offsets=[],seen=new Set(),ids=new Set(),grids=new Map();
+ const meta={kind:"stitched",source:"native"};
+ let size=0,failed=false,target=7,ambiguous=false;
+ // Earlier v7 segments may need upgrading when an SD-only v8 file is reached.
+ function promote(part){
+  const v=new DataView(part.buffer,part.byteOffset,part.byteLength);
+  for(let p=0;p<part.length;){
+   const n=v.getUint32(p+4,true);
+   part[p+3]=56;
+   v.setUint32(p+n-4,crc(part,p,p+n-4),true);
+   p+=n;
+  }
+  return new Blob([part]);
+ }
+ function add(e,ab){
+  check(!failed,"export closed");
+  failed=true; // Never return a partial recording after an error.
+  const b=new Uint8Array(ab),v=new DataView(ab);
+  const u=p=>v.getUint32(p,true),q=p=>Number(v.getBigUint64(p,true));
+  check(b.length>=130,"short segment");
+  const major=v.getUint16(4,true);
+  check(major===7||major===8,"major");
+  const magic=(p,s)=>v.getUint32(p,false)===s+(major-7);
+  if(major===8&&target===7){
+   check(!ambiguous,"v7 fields 11-20 cannot be converted");
+   target=8;
+   for(let i=0;i<parts.length;i++)parts[i]=promote(parts[i]);
+  }
+  const valid=(p,n)=>p+n<=b.length&&crc(b,p,p+n-4)===u(p+n-4);
+  const archive=e.finalized===true&&e.rows===undefined&&e.record_id===undefined;
+  check((e.format===major||(archive||e.archiveOnly)&&e.format===undefined)&&Number.isInteger(e.idx)&&e.idx>=0&&
+        (archive||Number.isInteger(e.rows)&&e.rows>0&&e.rows<=0xffffffff)&&
+        (e.finalized===false||e.finalized===true&&(e.clean===true||archive&&e.clean===undefined)&&
+         !e.fin_err&&e.bytes===b.length),
+        "invalid or incomplete segment "+e.idx);
+  check(b.length>=130&&magic(0,0x41535737)&&u(4)===0x40000+major&&u(12)===8192&&
+        u(16)===31&&!u(20)&&!u(24),"native profile");
+  const j=u(8),h=u(28);
+  check(j>=2&&j<=1048576&&j+128<=b.length&&crc(b,32,32+j,crc(b,0,28))===h,"header CRC");
+  const m=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(b.subarray(32,32+j)));
+  check(m.kind==="segment"&&m.source==="native"&&!m.grids&&
+        /^[0-9a-f]{32}$/i.test(m.record_id)&&(archive||m.record_id===e.record_id)&&!ids.has(m.record_id),
+        "segment identity");
+  ids.add(m.record_id);
+  if(m.fields!==undefined){
+   check(m.fields&&typeof m.fields==="object"&&!Array.isArray(m.fields),"fields");
+   if(!meta.fields)meta.fields={};
+   for(const [key,name] of Object.entries(m.fields)){
+    check(/^[1-9][0-9]{4}$/.test(key)&&+key>=16384&&+key<=32767&&typeof name==="string"&&name,"field declaration");
+    check(meta.fields[key]===name||(!meta.fields[key]&&!Object.values(meta.fields).includes(name)),"field conflict");
+    meta.fields[key]=name;
+   }
+  }
+  check(m.serial===undefined||typeof m.serial==="string","serial");
+  if(!parts.length)meta.serial=m.serial;
+  check(m.serial===meta.serial,"different detectors");
+  const cal=m.calibration;
+  check(cal===undefined||Array.isArray(cal)&&cal.length&&cal.length<=33&&cal.every(Number.isFinite),
+        "calibration");
+  const key=JSON.stringify(cal);
+  if(!grids.has(key)){
+   const id=grids.size;
+   check(id<255,"too many calibrations");
+   grids.set(key,id);
+   if(!id)meta.calibration=cal;
+   else{
+    if(!meta.grids)meta.grids={};
+    meta.grids[id]={channels:8192,calibration:cal};
+   }
+  }
+  const grid=grids.get(key),blocks=[];
+  let p=32+j,count=0,prev=0,last=0,gen=0,first=e.first_seq;
+  function checkpoint(closed,end){
+   check(valid(p,48)&&magic(p,0x434b5037)&&u(p+4)===closed&&q(p+8)===gen&&
+         q(p+16)===count&&q(p+24)===end&&q(p+32)===prev&&u(p+40)===h,"CKP"+major);
+   p+=48;
+  }
+  function state(number,end){
+   const wrap=first>last,n=wrap?88:76;
+   check(valid(p,n)&&magic(p,0x53544137)&&u(p+4)===n&&u(p+8)===h&&q(p+12)===number&&
+         q(p+20)===count&&q(p+28)===end&&q(p+36)===prev&&u(p+44)===e.session&&
+         u(p+48)===last&&u(p+52)===(wrap?2:1)&&!u(p+56)&&u(p+60)===e.session&&
+         u(p+64)===(wrap?0:first)&&u(p+68)===last&&
+         (!wrap||u(p+72)===e.session&&u(p+76)===first&&u(p+80)===0xffffffff),"STA"+major);
+   p+=n;
+  }
+  function payload(i,end,code){
+   if(code!==64){
+    check((code===0||code===1||code===2||code===4)&&end-i===8192*code,"row length");
+    return;
+   }
+   for(let group=0;group<128;group++){
+    const d=b[i++];
+    if(!d)continue;
+    if(d<=32&&!(d&(d-1)))i+=8*d;
+    else{
+     check(d>=129&&d<=192,"G64 descriptor");
+     let prior=-1;
+     for(let k=128;k<d;k++){
+      const x=b[i++];
+      check((x&63)>prior,"G64 channel");
+      prior=x&63;
+      if(x>=192){check(i+4<=end&&u(i)>=4,"G64 count");i+=4}
+     }
+    }
+    check(i<=end,"G64 length");
+   }
+   check(i===end,"G64 end");
+  }
+  function fields(i,end,durationUs){
+   const f={},lengths=[0,16,4,4,8,8,20,8,null,0,0,4,4,4,8,4,4,4,4,4,1];
+   const word=i=>v.getUint16(i,true);
+   let lastId=0;
+   while(i<end){
+    check(i+4<=end,"TLV header");
+    const id=word(i),len=word(i+2);i+=4;
+    check(id>lastId&&id<32768&&i+len<=end,"TLV tag/order/size");
+    lastId=id;
+    if(major===7&&id>=11&&id<=20){
+     ambiguous=true;
+     check(target===7,"v7 fields 11-20 cannot be converted");
+    }else if(id<=20){
+     // Native 8192-channel rows use a fixed grid, no v6 or saturation extension.
+     check(![6,8,9,10].includes(id)&&len===lengths[id],"TLV "+id);
+     if(id===1){
+      check(Math.abs(v.getFloat64(i,true))<=90&&Math.abs(v.getFloat64(i+8,true))<=180,"coordinates");
+      f[id]=true;
+     }else if(id===4)check(word(i+2)<=8192,"saturation");
+     else if(id===5||id===14)check(v.getBigInt64(i,true)!==-(1n<<63n),"time");
+     else if(id!==7&&id!==20){
+      const x=v.getFloat32(i,true);
+      check(Number.isFinite(x)&&(id===3||id===16||x>=0)&&(id!==18||x>0),"TLV value "+id);
+      f[id]=x;
+     }
+     if(id===11||id===13)check(f[id===11?2:12]>0,"dose uncertainty");
+     if(id===12)check(durationUs>0n,"dose duration");
+     if(id===14||id===15||id===20)check(f[1],"missing coordinates");
+     if(id===19)check(f[17]!==undefined,"missing speed");
+    }else if(id>=16384)check(m.fields?.[id],"undeclared field");
+    i+=len;
+   }
+   return f;
+  }
+  checkpoint(0,p+96);
+  check(!b.subarray(p,p+48).some(Boolean),"reserved checkpoint");
+  p+=48;
+  // Copy compressed rows into one buffer per segment. No input is mutated.
+  const out=new Uint8Array(ab.byteLength),w=new DataView(out.buffer);
+  let pos=0;
+  while(archive?p+4<=b.length&&!magic(p,0x53544137):count<e.rows){
+   if(!(count%256)){
+    const n=count/256,start=p;
+    check(valid(p,32)&&magic(p,0x424c4b37)&&q(p+4)===n&&q(p+12)===prev&&
+          q(p+20)===(n?blocks[n&(n-1)]:0),"BLK"+major);
+    p+=32;
+    if(n)state(n,start);
+    blocks.push(start);prev=start;
+   }
+   check(p+48<=b.length&&magic(p,0x524f5737),"missing row");
+   const n=u(p+4),seq=u(p+36),x=v.getUint16(p+42,true);
+   check(n>=48+x&&n<=32816+x&&valid(p,n)&&q(p+8)===count&&!b[p+41],"ROW"+major);
+   if(archive&&!count)first=seq;
+   check(u(p+32)===e.session&&seq===(count?(last+1)>>>0:first),"row identity");
+   const identity=e.session+":"+seq;
+   check(!seen.has(identity),"duplicate session/sequence");
+   seen.add(identity);
+   const split=p+n-4-x,durationUs=v.getBigUint64(p+24,true);
+   payload(p+44,split,b[p+40]);
+   const values=x?fields(split,p+n-4,durationUs):null;
+   if(onRow)onRow({endTicks:v.getBigInt64(p+16,true),durationUs,major,values,
+     session:e.session,seq,codec:b[p+40],payload:b.subarray(p+44,split),meta:m,channels:8192});
+   out.set(b.subarray(p,p+n),pos);
+   w.setBigUint64(pos+8,BigInt(offsets.length),true);
+   out[pos+3]=48+target;out[pos+41]=grid;
+   w.setUint32(pos+n-4,crc(out,pos,pos+n-4),true);
+   offsets.push(size+pos);
+   pos+=n;p+=n;last=seq;count++;
+   if(!(count%256)&&(count<e.rows||e.finalized)){gen++;checkpoint(0,p)}
+  }
+  if(e.finalized){
+   check(count>0,"empty segment");
+   const end=p;
+   state(++gen,end);checkpoint(1,end);
+   check(p===b.length,"trailing data");
+  }
+  parts.push(target===7?out.subarray(0,pos):new Blob([out.subarray(0,pos)]));
+  size+=pos;failed=false;
+ }
+ function finish(){
+  check(!failed&&offsets.length,"empty or incomplete export");
+  failed=true;
+  const json=new TextEncoder().encode(JSON.stringify(meta));
+  const head=new Uint8Array(32+json.length),hv=new DataView(head.buffer);
+  hv.setUint32(0,0x41535730+target);hv.setUint32(4,0x10000+target,true);
+  hv.setUint32(8,json.length,true);hv.setUint32(12,8192,true);hv.setUint32(16,1,true);
+  head.set(json,32);
+  const h=crc(json,0,json.length,crc(head,0,28));
+  hv.setUint32(28,h,true);
+  const index=new Uint8Array(offsets.length*8),iv=new DataView(index.buffer);
+  offsets.forEach((x,i)=>iv.setBigUint64(i*8,BigInt(head.length+x),true));
+  const tail=new Uint8Array(40),tv=new DataView(tail.buffer);
+  tv.setUint32(0,0x454e4430+target);tv.setBigUint64(8,BigInt(offsets.length),true);
+  tv.setBigUint64(16,BigInt(head.length+size),true);
+  tv.setUint32(24,crc(index,0,index.length),true);tv.setUint32(28,h,true);
+  tv.setUint32(36,crc(tail,0,36),true);
+  return new Blob([head,...parts,index,tail],{type:"application/octet-stream"});
+ }
+ return {add,finish};
+}
 
+function wfUnpack7(b,codec,channels,emit,skip){
+  let p=0;
+  const v=new DataView(b.buffer,b.byteOffset,b.byteLength);
+  function read(n){
+   const x=n===1?b[p]:n===2?v.getUint16(p,true):v.getUint32(p,true);
+   p+=n;return x;
+  }
+  if(!codec)skip(channels);
+  else if(codec!==64){for(let j=0;j<channels;j++)emit(read(codec))}
+  else for(let j=0;j<channels;j+=64){
+   const w=b[p++];
+   if(!w){skip(64);continue}
+   if(w>128){
+    let at=0;
+    for(let k=128;k<w;k++){
+     const x=b[p++],i=x&63;
+     skip(i-at);emit(x>=192?read(4):1+(x>>>6));at=i+1;
+    }
+    skip(64-at);
+   }else if(w<8){
+    for(let i=0;i<64;i++)emit((b[p+((i*w)>>>3)]>>>((i*w)&7))&((1<<w)-1));
+    p+=8*w;
+   }else for(let i=0;i<64;i++)emit(read(w/8));
+  }
+  if(p!==b.length)throw Error("ASWF payload");
+}
+function wfXml7(){
+ const pieces=[],calibrations=new Map();
+ let count=0,serial="",chunk="";
+ const stamp=(v,d)=>(v/d).toString()+((v%d)?"."+(v%d).toString().padStart(String(d).length-1,"0").replace(/0+$/,""):"");
+ function add({endTicks,durationUs,codec,payload:b,channels,meta,values}){
+  serial=meta.serial||"";
+  const cal=meta.calibration?.join(" ");
+  if(cal&&!calibrations.has(cal))calibrations.set(cal,"cal-"+(calibrations.size+1));
+  const ref=cal?' energyCalibrationReference="'+calibrations.get(cal)+'"':"";
+  const dur="PT"+stamp(durationUs,1000000n)+"S";
+  const start=endTicks-10n*durationUs;
+  const time=start>0n?"<StartDateTime>"+new Date(Number(start/10000n)).toISOString().slice(0,-1)+String(start%10000n).padStart(4,"0")+"Z</StartDateTime>":"";
+  let z=0,data="";
+  function emit(x){
+   if(!x){z++;return}
+   if(z){data+="0 "+z+" ";z=0}
+   data+=x+" ";
+  }
+  wfUnpack7(b,codec,channels,emit,n=>{z+=n});
+  if(z)data+="0 "+z;
+  count++;
+  const dose=[];
+  if(values)for(const [id,label] of [[2,"doseRate_uSv_h"],[11,"doseRateSigma_pct"],[12,"energyCompensatedDoseRate_uSv_h"],[13,"energyCompensatedDoseRateSigma_pct"]]){
+   if(values[id]!==undefined)dose.push(label+"="+values[id]);
+  }
+  const note=dose.length?"<Remark>ASWF "+dose.join(" ")+"</Remark>":"";
+  chunk+='<RadMeasurement id="m-'+count+'">'+note+'<MeasurementClassCode>Foreground</MeasurementClassCode>'+time+'<RealTimeDuration>'+dur+'</RealTimeDuration><Spectrum id="s-'+count+'" radDetectorInformationReference="det-1"'+ref+'><LiveTimeDuration>'+dur+'</LiveTimeDuration><ChannelData compressionCode="CountedZeroes">'+data.trimEnd()+'</ChannelData></Spectrum></RadMeasurement>\n';
+  if(chunk.length>262144){pieces.push(new Blob([chunk]));chunk=""}
+ }
+ function finish(){
+  let head='<?xml version="1.0" encoding="UTF-8"?>\n<RadInstrumentData xmlns="http://physics.nist.gov/N42/2011/N42"><RadInstrumentInformation id="inst-1"><RadInstrumentManufacturerName>KB Radar</RadInstrumentManufacturerName><RadInstrumentModelName>Atom Spectra</RadInstrumentModelName>';
+  if(serial)head+='<RadInstrumentIdentifier>'+serial.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')+'</RadInstrumentIdentifier>';
+  head+='</RadInstrumentInformation><RadDetectorInformation id="det-1"><RadDetectorCategoryCode>Gamma</RadDetectorCategoryCode><RadDetectorKindCode>CsI</RadDetectorKindCode></RadDetectorInformation>\n';
+  for(const [c,id] of calibrations)head+='<EnergyCalibration id="'+id+'"><CoefficientValues>'+c+'</CoefficientValues></EnergyCalibration>\n';
+  return new Blob([head,...pieces,chunk,'</RadInstrumentData>'],{type:"application/xml"});
+ }
+ return {add,finish};
+}
+
+// Freeze the row frontier before downloading the first byte of the archive.
+async function wfArchive7(format,request,progress){
+ const epoch=wfCacheEpoch;
+ const flash=await(await request("/api/waterfall/segments")).json();
+ const byId=new Map(),list=[];
+ for(const e of flash){
+  if(!e.rows)continue;
+  if(!/^seg_\d+\.aswf$/.test(e.name))throw Error("ASWF segment name");
+  byId.set(e.session+":"+e.idx,e);
+ }
+ let offset=0;
+ for(;;){
+  const page=await(await request("/api/storage?action=segments&offset="+offset)).json();
+  if(!page.ok||page.state!=="ready"||!Array.isArray(page.files))throw Error("microSD: "+page.state);
+  for(const file of page.files){
+   const m=/^WF_(\d{8}_\d{6})_S(\d{10})_[a-fA-F0-9]{8}_seg_(\d{10})\.aswf$/.exec(file.name);
+   if(!m)throw Error("microSD: "+file.name);
+   const session=+m[2],idx=+m[3],key=session+":"+idx;
+   let e=byId.get(key)||{idx,session,bytes:file.bytes,finalized:true};
+   // Migration keeps the record ID. Flash stays v7 until normal eviction.
+   if(e.format===7&&e.finalized&&e.clean&&e.record_id&&file.bytes===e.bytes+8*e.rows)
+     e={...e,format:8,bytes:file.bytes};
+   byId.delete(key);
+   list.push({e,url:"/api/storage?name="+encodeURIComponent(file.name),order:m[1]});
+  }
+  if(page.next==null)break;
+  if(!Number.isSafeInteger(page.next)||page.next<=offset)throw Error("microSD pagination");
+  offset=page.next;
+ }
+ for(const e of byId.values()){
+  // Include not-yet-archived files and the open tail once, at snapshot size.
+  const order=new Date(e.t_first*1000).toISOString().slice(0,19).replace(/[-:]/g,"").replace("T","_");
+  list.push({e,url:"/api/waterfall/segment?name="+encodeURIComponent(e.name),order});
+ }
+ if(!list.length)throw Error("microSD: 0 ASWF");
+ list.sort((a,b)=>a.order.localeCompare(b.order)||a.e.idx-b.e.idx);
+ const xml=format==="n42"?wfXml7():null;
+ let rows=0;
+ const writer=wfStitch7(row=>{if(xml)xml.add(row);rows++});
+ // Take the growing segment first so a long transfer does not expand it.
+ for(const item of list)if(!item.e.finalized)item.data=await(await request(item.url)).arrayBuffer();
+ for(const [i,item] of list.entries()){
+  progress(i,list.length,rows);
+  // Always enumerate the card and re-read the growing tail. Match only
+  // immutable files by full archive name, length and RID when available.
+  const id=item.e.finalized&&item.url.startsWith("/api/storage?name=")
+    ? item.url+":"+item.e.bytes+":"+(item.e.record_id||"") : "";
+  const cached=await wfGetFile(id);
+  const ab=item.data||cached||await(await request(item.url)).arrayBuffer();
+  writer.add(item.e,ab);
+  if(!cached&&i>=list.length-96)await wfPutFile(id,ab,epoch);
+ }
+ const file=writer.finish();
+ progress(list.length,list.length,rows);
+ return {file:xml?xml.finish():file,rows};
+}
+
+async function downloadArchive(format){
+ const en=LANG==="en",status=document.getElementById("wfExportStatus");
+ const buttons=["bExportN42","bExportAswf"].map(id=>document.getElementById(id));
+ if(buttons.some(b=>b.disabled))return;
+ const cancel=document.getElementById("wfExportCancel"),ctrl=new AbortController();
+ cancel.hidden=false;cancel.textContent=en?"Cancel":"Отмена";cancel.onclick=()=>ctrl.abort();
+ buttons.forEach(b=>b.disabled=true);
+ status.textContent="microSD …";
+ try{
+  if(!csrfToken)await loadCsrf();
+  const request=async url=>{
+   const r=await (window.heavyFetch||fetch).call(window,url,{cache:"no-store",signal:ctrl.signal,headers:{"X-CSRF-Token":csrfToken}});
+   if(!r.ok)throw Error("HTTP "+r.status);
+   return r;
+  };
+  const {file,rows}=await wfArchive7(format,request,(i,n,k)=>{status.textContent="microSD "+i+"/"+n+" · "+k+(en?" rows":" строк")});
+  ctrl.signal.throwIfAborted();
+  const prefix=document.getElementById("fx-prefix").value.replace(/[^a-zA-Z0-9_-]/g,"");
+  const a=document.createElement("a"),url=URL.createObjectURL(file);
+  a.href=url;a.download=(prefix?prefix+"_":"")+"waterfall_"+dskTs()+"."+format;
+  document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);
+  status.textContent=format.toUpperCase()+" · "+rows+(en?" rows":" строк");
+ }catch(e){
+  status.textContent=ctrl.signal.aborted?(en?"Cancelled":"Отменено"):(en?"Export failed · ":"Ошибка экспорта · ")+e.message;
+  lg(status.textContent);
+ }finally{buttons.forEach(b=>b.disabled=false);cancel.hidden=true;cancel.onclick=null}
+}
+document.getElementById("bExportN42").onclick=()=>downloadArchive("n42");
+document.getElementById("bExportAswf").onclick=()=>downloadArchive("aswf");
 document.getElementById("bDisk").onclick=function(){
  if(dskWritable||dskMemChunks)stopDiskStream();else startDiskStream();
 };
@@ -2201,6 +2977,7 @@ wf.addEventListener("wheel",function(e){
   viewBottom=wfhSliderBottom(parseInt(sb.value)||0,baseIndex+rows.length-1,baseIndex,rows.length,WFHd);   // #UI-4: пол окна = WFHd; P2-2: one formula, tested in test/web/wf_history_scroll_test.mjs
   draw();
  });
+ wfBindPlot();
  var savedPal="Inferno";
  try{var lp=localStorage.getItem("aswf-pal");if(lp&&PALETTES[lp])savedPal=lp;}catch(e){}
  applyPalette(savedPal);
@@ -2212,8 +2989,8 @@ wf.addEventListener("wheel",function(e){
  }catch(e){}
  await refreshStatus();
  refreshSystem();
- if(!recView)await backfill();
- connectWS();
+ wfReady=true;
+ wfResumePlot();
  var os=document.getElementById("oflSave"); if(os)os.onclick=saveOffload;   // #REC-11-A2
  loadOffload();
  (window.pollWhileVisible||setInterval)(refreshStatus,5000);

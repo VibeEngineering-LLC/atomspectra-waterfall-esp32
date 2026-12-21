@@ -90,6 +90,7 @@ static void ring_new_epoch(void)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_epoch++;
+    s_dose_prev_ok = false;   // never bridge a device reset
     s_count = 0;
     s_head  = 0;
     xSemaphoreGive(s_lock);
@@ -100,6 +101,13 @@ size_t monitor_copy_since(uint32_t since, monitor_sample_t *out, size_t max,
                           uint32_t *out_first_seq, uint32_t *out_next_seq,
                           uint32_t *out_epoch)
 {
+    return monitor_copy_since_dose(since,out,max,out_first_seq,out_next_seq,out_epoch,NULL);
+}
+
+size_t monitor_copy_since_dose(uint32_t since, monitor_sample_t *out, size_t max,
+                          uint32_t *out_first_seq, uint32_t *out_next_seq,
+                          uint32_t *out_epoch, float *rates)
+{
     if (!s_lock || !s_ring) {   // монитор отключён (alloc failed) — пустая серия
         if (out_first_seq) *out_first_seq = 1;
         if (out_next_seq)  *out_next_seq  = 1;
@@ -107,7 +115,13 @@ size_t monitor_copy_since(uint32_t since, monitor_sample_t *out, size_t max,
         return 0;
     }
     size_t n = 0;
+    // Never acquire the calibration/LUT mutex while holding the ring mutex.
+    bool read_dose = rates && boot_config_dose_live_enabled();
+    uint32_t gen = read_dose ? spectrogram_dose_gen() : 0;
+    read_dose = read_dose && !(gen & 1u) && spectrogram_dose_mode() == 2;
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    read_dose = read_dose && s_dose_ring &&
+        __atomic_load_n(&s_dose_gen_seen,__ATOMIC_ACQUIRE) == gen;
     uint32_t next  = s_last_seq + 1;
     uint32_t first = next;                        // «отдать нечего» по умолчанию
     uint32_t epoch = s_epoch;                     // строго под локом — когерентно с сэмплами
@@ -123,10 +137,18 @@ size_t monitor_copy_since(uint32_t since, monitor_sample_t *out, size_t max,
                 uint32_t seq = first + (uint32_t)i;
                 uint32_t idx = (s_head + s_cap - (s_last_seq - seq + 1)) % s_cap;
                 out[i] = s_ring[idx];
+                if (read_dose) rates[i] = s_dose_ring[idx];
             }
         }
     }
     xSemaphoreGive(s_lock);
+    if (rates) {
+        read_dose = read_dose && boot_config_dose_live_enabled() && spectrogram_dose_gen() == gen;
+        for (size_t i=0; i<n; ++i) {
+            rates[i] = read_dose && out[i].dur && isfinite(rates[i]) && rates[i]>=0
+                     ? rates[i] / (float)out[i].dur : NAN;
+        }
+    }
     if (out_first_seq) *out_first_seq = first;
     if (out_next_seq)  *out_next_seq  = next;
     if (out_epoch)     *out_epoch     = epoch;
@@ -222,9 +244,9 @@ static float dose_sample(uint32_t tsec, uint32_t prev_time, uint32_t resync)
     }
 
     uint32_t g0 = spectrogram_dose_gen();
-    if (g0 != s_dose_gen_seen) {          // кривую/коэффициент загрузили, удалили или сменили на лету
+    if (g0 != __atomic_load_n(&s_dose_gen_seen,__ATOMIC_ACQUIRE)) {          // кривую/коэффициент загрузили, удалили или сменили на лету
         dose_ring_fill_nan();
-        s_dose_gen_seen = g0;
+        __atomic_store_n(&s_dose_gen_seen,g0,__ATOMIC_RELEASE);
         s_dose_prev_ok = false;
     }
     if ((g0 & 1u) || spectrogram_dose_mode() != 2) { s_dose_prev_ok = false; return NAN; }
@@ -275,12 +297,15 @@ void monitor_dose_live(uint32_t w_sec, spec_dose_t *out)
     out->w = 0;
     if (!boot_config_dose_live_enabled()) { out->mode = "off"; return; }   // #DOSE-TOGGLE: тумблер выключен — режим "off", dose_rate null
 
+    uint32_t gen = spectrogram_dose_gen();
     int m = spectrogram_dose_mode();
     if (m == 2) {
         if (s_dose_alloc_failed) return;   // нет памяти под кольцо — клиентам "none"
         float ws = 0.0f;
         uint32_t sdd = 0, nd = 0;
+        if (__atomic_load_n(&s_dose_gen_seen,__ATOMIC_ACQUIRE)!=gen) return;
         monitor_window_dose(w_sec, &ws, &sdd, &nd);
+        if (spectrogram_dose_gen()!=gen) return;
         out->mode = "curve";
         out->w = sdd;
         if (sdd > 0 && isfinite(ws)) { out->have = true; out->rate = ws / (float)sdd; }
@@ -288,6 +313,7 @@ void monitor_dose_live(uint32_t w_sec, spec_dose_t *out)
         uint64_t sc = 0;
         uint32_t sd = 0, n = 0;
         monitor_window(w_sec, &sc, &sd, &n);
+        if (spectrogram_dose_gen()!=gen) return;
         out->mode = "scalar";
         out->w = sd;
         if (sd > 0) { out->have = true; out->rate = ((float)sc / (float)sd) * spectrogram_get_dose_k(); }
@@ -312,6 +338,7 @@ static void monitor_task(void *arg)
         // принятие по таймауту #58) — только опорная точка: иначе сэмпл получил
         // бы весь накопленный прибором набор разом (как строка водопада, У-3).
         if (!prev_valid || resync != prev_resync) {
+            s_dose_prev_ok = false;
             prev_counts = counts; prev_time = tsec; prev_resync = resync; prev_valid = true;
             continue;
         }

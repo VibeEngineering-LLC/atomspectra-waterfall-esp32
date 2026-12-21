@@ -1,3 +1,4 @@
+#include "sd14_trace.h"
 #include "flash_quiet.h"
 #include "flash_quiet_math.h"
 #include "atomspectra.h"
@@ -9,6 +10,21 @@
 static int64_t s_commit_us;
 static portMUX_TYPE s_commit_mux = portMUX_INITIALIZER_UNLOCKED;
 static SemaphoreHandle_t s_writer;
+static uint32_t s_phase, s_deferred;
+uint32_t sd14_flash_phase(void) { return __atomic_load_n(&s_phase, __ATOMIC_RELAXED); }
+void sd14_set_phase(uint32_t p) { __atomic_store_n(&s_phase, p, __ATOMIC_RELAXED); }
+uint32_t sd14_deferred(void) { return __atomic_load_n(&s_deferred, __ATOMIC_RELAXED); }
+
+// Autosave pump already owns the HTTP gate. Yield to the next pump instead
+// of sleeping with that gate held if the budget expired during lock acquisition.
+bool flash_quiet_try_slice(TickType_t ticks)
+{
+    if (!flash_quiet_writer_lock(ticks)) return false;
+    if (flash_quiet_can_start_slice()) return true;
+    flash_quiet_writer_unlock();
+    __atomic_fetch_add(&s_deferred, 1u, __ATOMIC_RELAXED);
+    return false;
+}
 
 void flash_quiet_init(void)
 {
@@ -63,6 +79,7 @@ bool flash_quiet_writer_lock(TickType_t wait_ticks)
 
 void flash_quiet_writer_unlock(void)
 {
+    sd14_set_phase(SD14_NONE);
     if (s_writer) xSemaphoreGive(s_writer);
 }
 

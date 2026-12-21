@@ -12,7 +12,9 @@ chk start_no_task_create  '! grep -q "xTaskCreate" <<<"$START"'
 chk start_notifies        'grep -q "xTaskNotifyGive" <<<"$START"'
 chk init_static_create    'grep -q "xTaskCreateStaticPinnedToCore(install_worker" <<<"$INIT"'
 chk no_dynamic_install    '! grep -qE "xTaskCreate(Pinned.*)?\(install" "$C"'
-HB=$(awk '/handle_ota_gh_install\(httpd_req_t/{p=1} p{print} p&&/^}/{exit}' "$W")
-L() { grep -n "$1" <<<"$HB" | head -1 | cut -d: -f1; }   # номер строки первого вхождения в теле обработчика
-chk nomem_503_before_409  '[ -n "$(L ESP_ERR_NO_MEM)" ] && [ -n "$(L "\"503 ")" ] && [ -n "$(L "\"409 ")" ] && [ "$(L ESP_ERR_NO_MEM)" -le "$(L "\"503 ")" ] && [ "$(L "\"503 ")" -lt "$(L "\"409 ")" ]'
+# Waveshare cannot install the generic board image, including from a cached UI.
+HB=$(awk '/handle_ota_wrong_profile\(httpd_req_t/{p=1} p{print} p&&/^}/{exit}' "$W")
+chk wrong_profile_forbidden 'grep -q HTTPD_403_FORBIDDEN <<<"$HB"'
+chk no_generic_install '! grep -q "ota_gh_install_start(" "$W"'
+chk both_routes_blocked '[ "$(grep -c "handle_ota_wrong_profile," "$W")" -eq 2 ]'
 [ $RC -eq 0 ] && echo "ALL PASSED"; exit $RC

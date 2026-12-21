@@ -15,6 +15,6 @@ sed 's/xTaskNotifyGive(s_install_worker);/xTaskCreatePinnedToCore(install_task, 
 run M1_create_in_start fail "$T/m1.c" "$W"
 sed 's/xTaskCreateStaticPinnedToCore(install_worker/xTaskCreatePinnedToCore(install_worker/' "$C" >"$T/m2.c"
 run M2_init_dynamic fail "$T/m2.c" "$W"
-sed 's/503 Service Unavailable/409 Conflict/' "$W" >"$T/m3.c"
-run M3_nomem_as_409 fail "$C" "$T/m3.c"
+sed 's/HTTPD_403_FORBIDDEN/HTTPD_400_BAD_REQUEST/' "$W" >"$T/m3.c"
+run M3_wrong_profile_status fail "$C" "$T/m3.c"
 [ $RC -eq 0 ] && echo "ALL PASSED"; exit $RC

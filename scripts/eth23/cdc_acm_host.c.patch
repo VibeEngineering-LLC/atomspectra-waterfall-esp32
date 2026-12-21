@@ -1,0 +1,119 @@
+--- cdc_acm_host.c
++++ cdc_acm_host.c
+@@ -83,6 +83,7 @@
+  * @param[in] transfer Transfer that triggered the callback
+  */
+ static void in_xfer_cb(usb_transfer_t *transfer);
++#include "in21.inc"
+ 
+ /**
+  * @brief Data send callback
+@@ -202,7 +203,9 @@
+         err, TAG, "Could not claim interface");
+     if (cdc_dev->data.in_xfer) {
+         ESP_LOGD(TAG, "Submitting poll for BULK IN transfer");
+-        ESP_ERROR_CHECK(usb_host_transfer_submit(cdc_dev->data.in_xfer));
++        in21_device *p=(in21_device *)cdc_dev;
++        ESP_GOTO_ON_ERROR(usb_host_transfer_submit(cdc_dev->data.in_xfer),err,TAG,"submit IN");
++        if(p->dual_mode) in21_start(p);
+     }
+ 
+     // If notification are supported, claim its interface and start polling its IN endpoint
+@@ -276,7 +279,7 @@
+     assert(p_cdc_acm_obj);
+     assert(dev);
+ 
+-    *dev = calloc(1, sizeof(cdc_dev_t));
++    *dev = calloc(1, sizeof(in21_device));
+     if (*dev == NULL) {
+         return ESP_ERR_NO_MEM;
+     }
+@@ -473,6 +476,12 @@
+         usb_host_transfer_free(cdc_dev->notif.xfer);
+         cdc_dev->notif.xfer = NULL;
+     }
++    in21_device *p=(in21_device *)cdc_dev;
++    if(p->second) {
++        usb_host_transfer_free(p->second);
++        p->second=NULL;
++    }
++    if(p->dual_mode) in21_depth(0,false);
+     if (cdc_dev->data.in_xfer != NULL) {
+         cdc_acm_reset_in_transfer(cdc_dev);
+         usb_host_transfer_free(cdc_dev->data.in_xfer);
+@@ -662,6 +671,20 @@
+     ESP_GOTO_ON_ERROR(
+         cdc_acm_transfers_allocate(cdc_dev, cdc_info.notif_ep, cdc_info.in_ep, in_buf_size, cdc_info.out_ep, open_config->out_buffer_size),
+         err, TAG,);
++    if (open_config->vid == 0x0403 && open_config->pid == 0x6001 &&
++        open_config->data_cb && !cdc_info.notif_ep && in_buf_size == 1024 && cdc_dev->data.in_mps == 64) {
++        in21_device *p=(in21_device *)cdc_dev;
++        p->dual_mode=true;
++        usb_transfer_t *b=NULL;
++        if(usb_host_transfer_alloc(in_buf_size,0,&b)==ESP_OK) {
++            b->callback=in_xfer_cb;
++            b->num_bytes=in_buf_size;
++            b->bEndpointAddress=cdc_dev->data.in_xfer->bEndpointAddress;
++            b->device_handle=cdc_dev->dev_hdl;
++            b->context=cdc_dev;
++            p->second=b;
++        }
++    }
+     ESP_GOTO_ON_ERROR(cdc_acm_start(cdc_dev, open_config->event_cb, open_config->data_cb, open_config->user_arg), err, TAG,);
+     *cdc_hdl_ret = (cdc_acm_dev_hdl_t)cdc_dev;
+     xSemaphoreGive(p_cdc_acm_obj->open_close_mutex);
+@@ -700,6 +723,7 @@
+         return ESP_OK;
+     }
+ 
++    ((in21_device *)cdc_dev)->stop=true;
+     // No user callbacks from this point
+     cdc_dev->notif.cb = NULL;
+     cdc_dev->data.in_cb = NULL;
+@@ -707,14 +731,20 @@
+ 
+     // Cancel polling of BULK IN and INTERRUPT IN
+     if (cdc_dev->data.in_xfer) {
+-        ESP_ERROR_CHECK(cdc_acm_reset_transfer_endpoint(cdc_dev->dev_hdl, cdc_dev->data.in_xfer));
++        esp_err_t cancel=cdc_acm_reset_transfer_endpoint(cdc_dev->dev_hdl, cdc_dev->data.in_xfer);
++        if(cancel!=ESP_OK) ESP_LOGW(TAG,"IN halt/flush: %s",esp_err_to_name(cancel));
+     }
+     if (cdc_dev->notif.xfer != NULL) {
+         ESP_ERROR_CHECK(cdc_acm_reset_transfer_endpoint(cdc_dev->dev_hdl, cdc_dev->notif.xfer));
+     }
+ 
+     // Release all interfaces
+-    ESP_ERROR_CHECK(usb_host_interface_release(p_cdc_acm_obj->cdc_acm_client_hdl, cdc_dev->dev_hdl, cdc_dev->data.intf_desc->bInterfaceNumber));
++    esp_err_t released=usb_host_interface_release(p_cdc_acm_obj->cdc_acm_client_hdl, cdc_dev->dev_hdl, cdc_dev->data.intf_desc->bInterfaceNumber);
++    if(released!=ESP_OK) {
++        // Outstanding URBs retain their context. The connection task retries.
++        xSemaphoreGive(p_cdc_acm_obj->open_close_mutex);
++        return released;
++    }
+     if ((cdc_dev->notif.intf_desc != NULL) && (cdc_dev->notif.intf_desc != cdc_dev->data.intf_desc)) {
+         ESP_ERROR_CHECK(usb_host_interface_release(p_cdc_acm_obj->cdc_acm_client_hdl, cdc_dev->dev_hdl, cdc_dev->notif.intf_desc->bInterfaceNumber));
+     }
+@@ -783,6 +813,8 @@
+ 
+ static void in_xfer_cb(usb_transfer_t *transfer)
+ {
++    in21_device *p=(in21_device *)transfer->context;
++    if(p->dual_mode) {in21_complete(p,transfer);return;}
+     ESP_LOGD(TAG, "in xfer cb");
+     cdc_dev_t *cdc_dev = (cdc_dev_t *)transfer->context;
+ 
+@@ -901,7 +933,13 @@
+ 
+     if (cdc_dev->data.in_xfer) {
+         ESP_LOGD(TAG, "Submitting poll for BULK IN transfer");
+-        ESP_ERROR_CHECK(usb_host_transfer_submit(cdc_dev->data.in_xfer));
++        in21_device *p=(in21_device *)cdc_dev;
++        if (!p->stop) {
++            p->expected=0;
++            esp_err_t rc=usb_host_transfer_submit(cdc_dev->data.in_xfer);
++            if(rc!=ESP_OK) {in21_fault(p,rc);return;}
++            if(p->dual_mode) in21_start(p);
++        }
+     }
+ 
+     if (cdc_dev->notif.xfer) {

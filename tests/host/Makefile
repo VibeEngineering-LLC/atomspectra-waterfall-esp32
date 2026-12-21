@@ -128,7 +128,7 @@ test-keepgoing: $(SRCS) test_util.h socket_budget_check.sh ../../main/socket_bud
 # aswf-v6 diff-review: настоящие seg_write_row/spectrogram_start/export_snapshot/h_export_aswf (дословно из main/*.c через glue_fw/extract_fn.py) с заглушками IDF
 glue_fw/gen/fn_spectrogram.inc: ../../main/spectrogram.c glue_fw/extract_fn.py
 	@mkdir -p glue_fw/gen
-	python3 glue_fw/extract_fn.py ../../main/spectrogram.c seg_cal_n seg_write_row spectrogram_start spectrogram_export_snapshot spectrogram_compute_dose_rate > $@
+	python3 glue_fw/extract_fn.py ../../main/spectrogram.c seg_cal_n seg_write_row spectrogram_start spectrogram_export_snapshot row_dose spectrogram_compute_dose_rate > $@
 glue_fw/gen/fn_export.inc: ../../main/web_waterfall.c glue_fw/extract_fn.py
 	@mkdir -p glue_fw/gen
 	python3 glue_fw/extract_fn.py ../../main/web_waterfall.c h_export_aswf > $@

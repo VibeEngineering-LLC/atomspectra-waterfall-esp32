@@ -13,7 +13,7 @@
 static inline int wf_seg_list_line(char *line, size_t cap, const wf_seg_reg_t *r, bool first)
 {
     char seq_s[16], sat_s[24], fe_s[8], rid_s[36];
-    wf_seg_rid_json(rid_s, sizeof rid_s, r->format == 7 && r->rid_ok, r->record_id);
+    wf_seg_rid_json(rid_s, sizeof rid_s, (r->format == 7 || r->format == 8) && r->rid_ok, r->record_id);
     if (r->seg_seq) snprintf(seq_s, sizeof(seq_s), "%" PRIu32, r->seg_seq);
     else            snprintf(seq_s, sizeof(seq_s), "null");
     if (r->started_at) snprintf(sat_s, sizeof(sat_s), "%lld", (long long)r->started_at);
@@ -29,7 +29,7 @@ static inline int wf_seg_list_line(char *line, size_t cap, const wf_seg_reg_t *r
                      ",\"t_last\":%" PRIu32 ",\"step\":%" PRIu32 ",\"record_id\":%s}",
                      first ? "" : ",", r->idx, r->idx, (long)r->bytes, (long)r->rows,
                      r->finalized ? "true" : "false", seq_s, sat_s, clean_s, fe_s,
-                     r->format == 7 ? 7u : 6u,
+                     (r->format == 7 || r->format == 8) ? (unsigned)r->format : 6u,
                      r->session, r->first_seq, r->t_first, r->t_last, r->step, rid_s);
     /* snprintf returns the WANTED length: refuse truncation instead of sending past the buffer */
     if (n < 0 || (size_t)n >= cap) return -1;

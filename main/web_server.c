@@ -1,7 +1,10 @@
+#include "sd14_trace.h"
 #include "lan.h"
+#include "esp_private/esp_clk.h"
 #include "sd_archive.h"
 #include "socket_budget.h"  // 1.2.36 P1: #error при устаревшем sdkconfig (LWIP_MAX_SOCKETS/ACTIVE_TCP < 24)
 #include "atomspectra.h"
+#include "shotrace.h"
 #include "calib_autoread.h"  // #AWF-12b R4: calib_is_missing — тот же снимок, что "calibration"
 #include "calib_export.h"    // R7 (sweep-A): признак «калибровка есть» в экспорте XML/N42/SPE
 #include "http_gate_budget.h" // P-009 (sweep-A): единый бюджет ожидания HEAVY-слота
@@ -544,22 +547,30 @@ static esp_err_t handle_debug_log_config_set(httpd_req_t *req)
 // Read-only (CSRF не нужен, как /api/devlog). Ответ:
 //   {"epoch":E,"next_seq":N,"first_seq":F,"interval_base":1,
 //    "samples":[[end_sec,dur,counts,t_c|null],...]}
+// dose=1 appends a fifth field, uSv/h or null. Otherwise rows retain four fields.
 // samples — от max(since+1, старейший в кольце), чанк <= 2000 шт; клиент
 // дотягивает циклом, пока не догонит next_seq. Стрим httpd_resp_send_chunk
 // (паттерн h_export_aswf) — без гигантского JSON-дерева в куче.
-#define MON_SERIES_CHUNK 2000   // 2000 × 12 Б = ~24 КБ PSRAM на время запроса
+#define MON_SERIES_CHUNK 2000   // 24 kB per request, 32 kB with dose=1
 
 static esp_err_t handle_monitor_series(httpd_req_t *req)
 {
     uint32_t since = 0;
     char q[48], v[16];
-    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
-        httpd_query_key_value(q, "since", v, sizeof(v)) == ESP_OK)
-        since = strtoul(v, NULL, 10);
+    bool want_dose = false;
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+        if (httpd_query_key_value(q, "since", v, sizeof(v)) == ESP_OK)
+            since = strtoul(v, NULL, 10);
+        want_dose = httpd_query_key_value(q, "dose", v, sizeof(v)) == ESP_OK && !strcmp(v,"1");
+    }
 
+    // One request-local allocation. Preserve the existing 4800-byte fallback.
+    size_t stride = sizeof(monitor_sample_t) + (want_dose ? sizeof(float) : 0);
     size_t cap = MON_SERIES_CHUNK;
-    monitor_sample_t *smp = heap_caps_malloc(cap * sizeof(*smp), MALLOC_CAP_SPIRAM);
-    if (!smp) { cap = 400; smp = malloc(cap * sizeof(*smp)); }  // fallback: internal, чанк меньше
+    void *storage = heap_caps_malloc(cap * stride, MALLOC_CAP_SPIRAM);
+    if (!storage) { cap = 400 * sizeof(monitor_sample_t) / stride; storage = malloc(cap * stride); }
+    monitor_sample_t *smp = storage;
+    float *rates = storage && want_dose ? (float *)((uint8_t *)storage + cap * sizeof(*smp)) : NULL;
     char *buf = malloc(2048);
     if (!smp || !buf) {
         free(smp);
@@ -569,7 +580,7 @@ static esp_err_t handle_monitor_series(httpd_req_t *req)
     }
 
     uint32_t first = 0, next = 0, epoch = 0;
-    size_t n = monitor_copy_since(since, smp, cap, &first, &next, &epoch);
+    size_t n = monitor_copy_since_dose(since, smp, cap, &first, &next, &epoch, rates);
 
     httpd_resp_set_type(req, "application/json");
     int pos = snprintf(buf, 2048,
@@ -584,6 +595,13 @@ static esp_err_t handle_monitor_series(httpd_req_t *req)
             pos += snprintf(buf + pos, 2048 - pos, "%s[%" PRIu32 ",%u,%" PRIu32 ",%s%d.%d]",
                             i ? "," : "", smp[i].end_sec, (unsigned)smp[i].dur, smp[i].counts,
                             smp[i].t_dc < 0 ? "-" : "", abs(smp[i].t_dc) / 10, abs(smp[i].t_dc) % 10);
+        if (rates) {
+            --pos; // replace the closing bracket only for the opt-in representation
+            if (isfinite(rates[i]))
+                pos += snprintf(buf + pos, 2048 - pos, ",%.9g]", (double)rates[i]);
+            else
+                pos += snprintf(buf + pos, 2048 - pos, ",null]");
+        }
         if (pos > 1900) { httpd_resp_send_chunk(req, buf, pos); pos = 0; }
     }
     pos += snprintf(buf + pos, 2048 - pos, "]}");
@@ -623,37 +641,10 @@ static esp_err_t handle_reset(httpd_req_t *req)
     return ESP_OK;
 }
 
-// AWF-5: GET /api/ota/github/check -- сверка последнего релиза GitHub.
-// Ответ строит ota_gh_check() (main/ota_github_client.c).
-static esp_err_t handle_ota_gh_check(httpd_req_t *req)
+// The generic GitHub feed serves a different board. Reject stale UI clients.
+static esp_err_t handle_ota_wrong_profile(httpd_req_t *req)
 {
-    if (!csrf_check(req)) return ESP_FAIL;   // S-01 (1.2.30): тяжёлый GET — токен обязателен (drive-by с чужой страницы)
-    char resp[560];   // #AWF-6: +html_url (до 200 Б) поверх прежних полей; LK-07: +"state"
-    ota_gh_check_async(resp, sizeof(resp));   // LK-07: проверка в фоне, httpd не ждёт GitHub
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_sendstr(req, resp);
-    return ESP_OK;
-}
-
-// AWF-5: POST /api/ota/github/install -- запускает фоновую задачу
-// (ota_github_client.c: install_task); httpd-worker не блокируется на минуты
-// сетевого приёма/прошивки.
-static esp_err_t handle_ota_gh_install(httpd_req_t *req)
-{
-    if (!csrf_check(req)) return ESP_FAIL;
-    esp_err_t e = ota_gh_install_start();
-    if (e == ESP_ERR_NO_MEM) {   // #63: нет памяти/задача не создана — не «уже идёт», UI показывает своё сообщение (503)
-        httpd_resp_set_status(req, "503 Service Unavailable");
-        httpd_resp_sendstr(req, "Install task unavailable: out of memory");
-        return ESP_FAIL;
-    }
-    if (e != ESP_OK) {
-        httpd_resp_set_status(req, "409 Conflict");
-        httpd_resp_sendstr(req, "Install already running");
-        return ESP_FAIL;
-    }
-    httpd_resp_sendstr(req, "{\"ok\":true}");
-    return ESP_OK;
+    return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Use waveshare-s3-eth.ota.bin");
 }
 
 // AWF-5: GET /api/ota/github/progress -- опрос UI во время установки.
@@ -2135,6 +2126,7 @@ static esp_err_t handle_system(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "heap_walk_us", (double)s_walk_us);
     cJSON_AddNumberToObject(root, "heap_walk_age_ms", (double)((slow_now - s_slow_at) / 1000));
     cJSON_AddNumberToObject(root, "psram_total", heap_caps_get_total_size(MALLOC_CAP_SPIRAM));
+    cJSON_AddNumberToObject(root, "cpu_mhz", esp_clk_cpu_freq() / 1000000);
     cJSON_AddNumberToObject(root, "psram_free", heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     cJSON_AddNumberToObject(root, "psram_largest", psram_largest);
     // Wi-Fi берёт буферы кадров из internal (#FW-50). int_* включают DMA-резерв
@@ -2189,6 +2181,7 @@ static esp_err_t handle_system(httpd_req_t *req)
     wifi_ap_record_t ap;
     if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
         cJSON_AddNumberToObject(root, "rssi", ap.rssi);
+        cJSON_AddNumberToObject(root, "wifi_channel", ap.primary);
         cJSON_AddStringToObject(root, "ssid", (char *)ap.ssid);
     }
     // #FIELD-6: сетевой режим + статус полевого AP + источник времени (для system.html).
@@ -2242,9 +2235,60 @@ static esp_err_t handle_usb_recover(httpd_req_t *req)
     return httpd_resp_sendstr(req, "{\"ok\":true,\"reopening\":true}");
 }
 
+static esp_err_t handle_sho_trace(httpd_req_t *req)
+{
+    if (!csrf_check(req)) return ESP_FAIL;
+    uint64_t since = 0;
+    if (httpd_req_get_url_query_len(req)) {
+        char q[64], value[21];
+        if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK ||
+            httpd_query_key_value(q, "since", value, sizeof(value)) != ESP_OK ||
+            !value[0]) goto malformed;
+        for (const char *p = value; *p; ++p) {
+            unsigned digit = (unsigned)(*p - '0');
+            if (digit > 9 || since > (UINT64_MAX - digit) / 10) goto malformed;
+            since = since * 10 + digit;
+        }
+    }
+    char *buf = heap_caps_malloc(SHOTRACE_JSON_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    size_t len = buf ? usb_host_cdc_sho_trace(since, buf, SHOTRACE_JSON_CAP) : 0;
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_type(req, "application/json");
+    if (!len) {
+        if (buf) heap_caps_free(buf);
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        return httpd_resp_sendstr(req, "{\"error\":\"trace_unavailable\"}");
+    }
+    esp_err_t result = httpd_resp_send(req, buf, len);
+    heap_caps_free(buf);
+    return result;
+malformed:
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid since");
+}
+
+static esp_err_t handle_sho_test(httpd_req_t *req)
+{
+    if (!csrf_check(req)) return ESP_FAIL;
+    if (req->content_len != 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Expected empty body");
+        return ESP_FAIL;
+    }
+    uint32_t started, duration;
+    httpd_resp_set_type(req, "application/json");
+    if (!usb_host_cdc_sho_test_start(&started, &duration)) {
+        httpd_resp_set_status(req, "409 Conflict");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"not_ready\"}");
+    }
+    char body[96];
+    snprintf(body, sizeof(body), "{\"ok\":true,\"started_ms\":%" PRIu32
+             ",\"duration_ms\":%" PRIu32 "}", started, duration);
+    return httpd_resp_sendstr(req, body);
+}
+
 // #FW-22: глубокая USB-Host диагностика (read-only JSON снапшота usb_diag_snapshot_t).
 // Инструментация для #FW-43 (hot-plug re-init): enum_cb_count/open_attempts/cdc_open/
 // last_open_errno/rx_cb_count/pkt_hist позволяют увидеть, где рвётся реконнект прибора.
+#include "in21.h"
 static esp_err_t handle_usb_diag(httpd_req_t *req)
 {
     usb_diag_snapshot_t d;
@@ -2289,6 +2333,29 @@ static esp_err_t handle_usb_diag(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "rx_last_len",           d.rx_last_len);
     cJSON_AddStringToObject(root, "rx_last_first16_hex",   d.rx_last_first16_hex);
     cJSON_AddNumberToObject(root, "line_status_errors",    d.line_status_errors);
+    cJSON_AddNumberToObject(root, "autosave_window_deferrals", sd14_deferred());
+    cJSON_AddNumberToObject(root, "ftdi_oe", d.rx14.ftdi_oe);
+    cJSON_AddNumberToObject(root, "ftdi_pe", d.rx14.ftdi_pe);
+    cJSON_AddNumberToObject(root, "ftdi_fe", d.rx14.ftdi_fe);
+    cJSON_AddNumberToObject(root, "ftdi_fifo", d.rx14.ftdi_fifo);
+    cJSON_AddNumberToObject(root, "ftdi_status_only", d.rx14.ftdi_status_only);
+    cJSON_AddNumberToObject(root, "ftdi_status_only_errors", d.rx14.ftdi_status_only_errors);
+    cJSON_AddNumberToObject(root, "ftdi_last_error_us", d.rx14.ftdi_last_error_us);
+    cJSON_AddNumberToObject(root, "ftdi_last_error_mask", d.rx14.ftdi_last_error_mask);
+    cJSON_AddNumberToObject(root, "ftdi_last_error_flash_phase", d.rx14.ftdi_last_error_flash_phase);
+    cJSON_AddNumberToObject(root, "ftdi_last_error_gap_us", d.rx14.ftdi_last_error_gap_us);
+    cJSON_AddNumberToObject(root, "rx_cb_last_us", d.rx14.rx_cb_last_us);
+    cJSON_AddNumberToObject(root, "rx_cb_max_us", d.rx14.rx_cb_max_us);
+    cJSON_AddNumberToObject(root, "rx_burst_gap_last_us", d.rx14.rx_burst_gap_last_us);
+    cJSON_AddNumberToObject(root, "rx_burst_gap_max_us", d.rx14.rx_burst_gap_max_us);
+    cJSON_AddNumberToObject(root, "rx_burst_gap_samples", d.rx14.rx_burst_gap_samples);
+    in21_stats stats21;
+    in21_snapshot(&stats21);
+#define IN21_JSON(n) cJSON_AddNumberToObject(root,"in21_" #n,stats21.n);
+    IN21_FIELDS(IN21_JSON)
+    IN21_JSON(oe_last_us)
+#undef IN21_JSON
+    cJSON_AddNumberToObject(root,"in21_lwip_cpu",CONFIG_LWIP_TCPIP_TASK_AFFINITY);
     cJSON_AddNumberToObject(root, "pkt_hist",              d.pkt_hist);
     cJSON_AddNumberToObject(root, "pkt_text",              d.pkt_text);
     cJSON_AddNumberToObject(root, "pkt_stat",              d.pkt_stat);
@@ -2308,6 +2375,22 @@ static esp_err_t handle_usb_diag(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "acq_intent",            d.acq_intent);
     cJSON_AddNumberToObject(root, "acq_resend_count",      d.acq_resend_count);
     cJSON_AddNumberToObject(root, "last_acq_resend_ts_ms", d.last_acq_resend_ts_ms);
+    cJSON_AddNumberToObject(root, "sho_auto_count", d.sho_auto_count);
+    cJSON_AddNumberToObject(root, "sho_auto_errors", d.sho_auto_errors);
+    cJSON_AddNumberToObject(root, "sho_auto_tx_us", d.sho_auto_tx_us);
+    cJSON_AddNumberToObject(root, "sho_auto_ack_us", d.sho_auto_ack_us);
+    cJSON_AddNumberToObject(root, "sho_auto_hist_us", d.sho_auto_hist_us);
+    cJSON_AddNumberToObject(root, "sho_auto_commit_us", d.sho_auto_commit_us);
+    cJSON_AddStringToObject(root, "sho_auto_state", d.sho_auto_state);
+    cJSON_AddNumberToObject(root, "sho_last_ts_ms", d.sho_last_ts_ms);
+    cJSON_AddNumberToObject(root, "sho_last_commit_ms", d.sho_last_commit_ms);
+    cJSON_AddNumberToObject(root, "sho_last_gap_ms", d.sho_last_gap_ms);
+    cJSON_AddBoolToObject(root, "sho_test_active", d.sho_test_active);
+    cJSON_AddBoolToObject(root, "sho_test_cancelled", d.sho_test_cancelled);
+    cJSON_AddNumberToObject(root, "sho_test_started_ms", d.sho_test_started_ms);
+    cJSON_AddNumberToObject(root, "sho_test_finished_ms", d.sho_test_finished_ms);
+    cJSON_AddNumberToObject(root, "sho_test_sent_ms", d.sho_test_sent_ms);
+    cJSON_AddNumberToObject(root, "sho_test_hidden_commits", d.sho_test_hidden_commits);
     cJSON_AddNumberToObject(root, "drv_task_alive_ts_ms",  d.drv_task_alive_ts_ms);
     cJSON_AddNumberToObject(root, "conn_task_alive_ts_ms", d.conn_task_alive_ts_ms);
     cJSON_AddNumberToObject(root, "dma_free_largest",      d.dma_free_largest);
@@ -3012,10 +3095,8 @@ static esp_err_t handle_404(httpd_req_t *req, httpd_err_code_t err)
 
 // F1: общий трамплин над uris[] (регистрация ниже, web_server_init) — индекс
 // в user_ctx выбирает исходный обработчик из простого массива функций (без
-// malloc/struct). DOC-URI-1: единственный источник истины по числу и запасу
-// max_uri_handlers — комментарий у config.max_uri_handlers=90 ниже (пересчитан
-// 2026-09-27: 79 факт, запас +11); эта строка раньше повторяла устаревшие числа
-// (80/~53) и разошлась с ними при последнем поднятии лимита.
+// malloc/struct). DOC-URI-1: расчёт общего числа маршрутов приведён у
+// config.max_uri_handlers ниже. Здесь нужен запас только для uris[].
 #define WEB_SERVER_URI_MAX 90
 static esp_err_t (*s_wrap_handlers[WEB_SERVER_URI_MAX])(httpd_req_t *);
 
@@ -3050,12 +3131,7 @@ bool web_server_init(void)
     // tskNO_AFFINITY позволял httpd (prio 5) исполняться на core 0 рядом с
     // USB-приёмом — уводим целиком.
     config.core_id = 1;
-    // #WF-2/#MON-1/#FIELD-4/#FW-50/issue #52/AWF-5: О9 (release-gate-firmware-
-    // v1.2.28-code.md) — пересчитано 2026-09-28 теми же командами (см. ниже):
-    // 62 в uris[] (1.2.31: +/api/import) + 19 reg + 1 /ws/waterfall = 82, не 79 (комментарий отстал
-    // от кода при добавлении эндпоинтов после 2026-09-27). С лимитом 80 запас был бы всего +1 —
-    // ПОСЛЕДНИЙ обработчик молча не регистрировался бы → тихий 404 (та самая
-    // авария, которой лимит 45 стоил цикла reconnect). 90 даёт запас +8 (82 из 90).
+    // sd19.2: 68 uris[] + 20 reg + 1 /ws/waterfall = 89 из 96.
     // Добавляешь эндпоинт — пересчитай:
     //   awk '/httpd_uri_t uris\[\]/,/^    };/' main/web_server.c | grep -cE '^\s*\{"/'
     //   grep -cE '^\s*reg\(server' main/web_waterfall.c   (+1 на /ws/waterfall)
@@ -3108,8 +3184,8 @@ bool web_server_init(void)
         {"/api/monitor/series",          HTTP_GET,  handle_monitor_series,   NULL},  // #MON-1
         {"/api/reset",                   HTTP_POST, handle_reset,            NULL},
         {"/api/ota",                     HTTP_POST, handle_ota,              NULL},  // AWF-4
-        {"/api/ota/github/check",        HTTP_GET,  handle_ota_gh_check,     NULL},  // AWF-5
-        {"/api/ota/github/install",      HTTP_POST, handle_ota_gh_install,   NULL},  // AWF-5
+        {"/api/ota/github/check",        HTTP_GET,  handle_ota_wrong_profile,     NULL},  // AWF-5
+        {"/api/ota/github/install",      HTTP_POST, handle_ota_wrong_profile,   NULL},  // AWF-5
         {"/api/ota/github/progress",     HTTP_GET,  handle_ota_gh_progress,  NULL},  // AWF-5
         {"/api/ota/github/channel",      HTTP_GET,  handle_ota_gh_channel_get, NULL},// AWF-5
         {"/api/ota/github/channel",      HTTP_POST, handle_ota_gh_channel_set, NULL},// AWF-5
@@ -3131,6 +3207,8 @@ bool web_server_init(void)
         {"/api/boot-journal",            HTTP_GET,  handle_boot_journal,     NULL},
         {"/api/usb-diag",                HTTP_GET,  handle_usb_diag,         NULL},  // #FW-22
         {"/api/usb/recover",             HTTP_POST, handle_usb_recover,      NULL},  // #FW-43
+        {"/api/debug/sho-test",          HTTP_POST, handle_sho_test,         NULL},
+        {"/api/debug/sho-trace",         HTTP_GET,  handle_sho_trace,        NULL},
         {"/api/reboot-device",           HTTP_POST, handle_reboot_device,    NULL},
         {"/api/wifi/reset",              HTTP_POST, handle_wifi_reset,       NULL},
         {"/api/reboot-esp",              HTTP_POST, handle_reboot_esp,       NULL},
