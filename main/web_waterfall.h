@@ -2,10 +2,12 @@
 
 #include "esp_http_server.h"
 #include <stdbool.h>
+#include <stdint.h>
+uint32_t wf_dl_fallback_count(void);
 
 // Регистрирует все HTTP/WS-обработчики водопада на уже запущенном сервере
 // и подписывает WS-броадкаст на новые строки спектрограммы.
-void web_waterfall_register(httpd_handle_t server);
+bool web_waterfall_register(httpd_handle_t server);
 
 // Колбэк httpd_config_t.close_fn: чистит WS-реестр при ЛЮБОМ закрытии сокета
 // (graceful close, RST, LRU-purge при F5 и пр.), затем закрывает сокет вручную

@@ -1,4 +1,4 @@
-﻿#include "atomspectra.h"
+#include "atomspectra.h"
 #include "boot_journal.h"
 #include "esp_app_desc.h"
 #include "spectrogram.h"
@@ -168,8 +168,18 @@ void app_main(void)
     // #FIELD-1: рабочий сетевой стек — общий для Indoor (STA) и Outdoor (полевой AP).
     ota_busy_init();         // AWF-5 P1-фикс: до обоих OTA-путей
     ota_gh_client_init();   // AWF-5: до web_server_init — эндпоинты уже могут читать s_progress
-    web_server_init();
+
     monitor_init();      // #MON-1: кольцо серии CPS (6 ч в PSRAM) + задача-подписчик коммитов
+    const bool httpd_up=web_server_init();
+    if (!httpd_up) {
+        esp_ota_img_states_t image_state;
+        ESP_LOGE(TAG,"HTTP startup incomplete; OTA cannot be confirmed");
+        if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &image_state)==ESP_OK &&
+            image_state==ESP_OTA_IMG_PENDING_VERIFY && esp_ota_check_rollback_is_possible()) {
+            spectrogram_prepare_reboot();
+            esp_ota_mark_app_invalid_rollback_and_reboot();
+        }
+    }
     tcp_bridge_init();
     cmdlog_glue_start();   // 1.2.39-t1: журнал команд + STATE-строки (после сети и спектра)
     if (net_mode == NET_MODE_STA) {
@@ -202,21 +212,14 @@ void app_main(void)
     // AWF-2a (#2): проверка возврата из fallback Field AP — раз в 15 тиков
     // (10с*15=150с, ~2.5 мин); функция сама no-op вне Field AP/при клиентах.
     int wifi_return_tick = 0;
-    // AWF-4: rollback-подтверждение образа после Wi-Fi OTA. httpd уже поднят
-    // (web_server_init() выше, безусловно); ждём именно Wi-Fi (в Outdoor/Field
-    // AP wifi_is_connected() истинно, когда есть клиент, — тоже валидный "жив").
     bool ota_valid_marked = false;
     uint32_t seconds_since_boot = 0;   // D3: тик main() — доказательство, что цикл жив
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(10000));
         seconds_since_boot += 10;
-        // D3 (P1, verify-awf4-2026-09-27.md): было только wifi_is_connected() —
-        // в Field/Outdoor AP без клиентов никогда true (wifi_manager.c:602-604),
-        // образ никогда не подтверждался. httpd уже поднят безусловно (см.
-        // комментарий выше) -> httpd_up=true; N=30с — main/ota_mark_valid_plan.h.
-        if (!ota_valid_marked &&
+        if (httpd_up && !ota_valid_marked &&
             ota_mark_valid_should_fire(wifi_is_connected(), usb_host_cdc_is_connected(),
-                                        /*httpd_up=*/true, seconds_since_boot, 30)) {
+                                        httpd_up, seconds_since_boot, 30)) {
             ota_valid_marked = true;
             esp_err_t e = esp_ota_mark_app_valid_cancel_rollback();
             if (e != ESP_OK)

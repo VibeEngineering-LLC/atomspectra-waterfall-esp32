@@ -229,9 +229,15 @@ static void offload_task(void *arg)
 //  Публичный API
 // ----------------------------------------------------------------------------
 
+// Disabled offload needs neither a task nor a 6 KiB internal stack.
+// Keep a started task alive so disabling during a transfer remains safe.
+static bool start_offload(void)
+{
+    return s_task || xTaskCreatePinnedToCore(offload_task,"wf_ofl",6144,NULL,4,&s_task,1)==pdPASS;
+}
 void wf_offload_init(void)
 {
-    if (s_task) return;                              // идемпотентно
+    if (s_lock) return;                              // идемпотентно
     s_lock = xSemaphoreCreateMutex();
     memset(&s_stat, 0, sizeof(s_stat));
     s_stat.last_ok_at = 0;
@@ -241,7 +247,7 @@ void wf_offload_init(void)
              s_cfg.url[0]  ? s_cfg.url  : "(none)",
              s_cfg.user[0] ? "basic"   : "none");
     // Сеть на core 1 (#TCP-2), низкий приоритет — не мешать рекордеру/USB.
-    xTaskCreatePinnedToCore(offload_task, "wf_ofl", 6144, NULL, 4, &s_task, 1);
+    if (s_cfg.enabled && !start_offload()) ESP_LOGE(TAG,"offload task unavailable");
 }
 
 void wf_offload_get_cfg(wf_offload_cfg_t *out)
@@ -272,6 +278,12 @@ int wf_offload_set_cfg(const wf_offload_cfg_t *in)
         return WF_OFFLOAD_ERR_INVALID;
     }
 
+    if(n.enabled && s_lock){
+        CFGLOCK();
+        bool started=start_offload();
+        CFGUNLOCK();
+        if(!started)return WF_OFFLOAD_ERR_TASK;
+    }
     if (nvs_save(&n) != 0) return WF_OFFLOAD_ERR_NVS;
 
     CFGLOCK(); s_cfg = n; CFGUNLOCK();

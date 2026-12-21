@@ -142,7 +142,7 @@ static uint32_t  s_seg_zombie = 0xFFFFFFFFu; // AUD-ASW126 #2: delivered, unlink
 // а не s_fs_lock: httpd не должен вставать на секундных удержаниях писателя (#FW-61).
 _Static_assert(WF_PIN_UNLINK_SLOTS == 4, "initializer below lists exactly 4 slots");
 static wf_pull_pin_t s_pull_pin = {
-    .pull = WF_PIN_NONE,
+    .used = 0,
     .unlinking = { WF_PIN_NONE, WF_PIN_NONE, WF_PIN_NONE, WF_PIN_NONE },
 };
 static portMUX_TYPE  s_pin_mux = portMUX_INITIALIZER_UNLOCKED;

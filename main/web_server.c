@@ -1,3 +1,4 @@
+#include "esp_private/esp_clk.h"
 #include "socket_budget.h"  // 1.2.36 P1: #error при устаревшем sdkconfig (LWIP_MAX_SOCKETS/ACTIVE_TCP < 24)
 #include "atomspectra.h"
 #include "calib_autoread.h"  // #AWF-12b R4: calib_is_missing — тот же снимок, что "calibration"
@@ -1280,7 +1281,15 @@ EMBED_HTML_HANDLER(handle_index,        index_html)
 EMBED_HTML_HANDLER(handle_saved_page,   saved_html)
 EMBED_HTML_HANDLER(handle_system_page,  system_html)
 EMBED_HTML_HANDLER(handle_service_page, service_html)
-EMBED_HTML_HANDLER(handle_monitor_page, monitor_html)
+static esp_err_t handle_monitor_page(httpd_req_t *req)
+{
+    extern const uint8_t start[] asm("_binary_monitor_html_gz_start");
+    extern const uint8_t end[] asm("_binary_monitor_html_gz_end");
+    httpd_resp_set_type(req, "text/html");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+    return httpd_resp_send(req, (const char *)start, end - start);
+}
 EMBED_HTML_HANDLER(handle_captive_page, captive_html)   // #FIELD-10/#FIELD-11: лёгкая captive-landing
 // F1 (итоговое ревью 25.09): обёртка handle_captive_page_route (откат метки
 // активности через prev-таблицу) убрана вместе со всей prev/cancel-моделью —
@@ -2125,6 +2134,7 @@ static esp_err_t handle_system(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "heap_walk_us", (double)s_walk_us);
     cJSON_AddNumberToObject(root, "heap_walk_age_ms", (double)((slow_now - s_slow_at) / 1000));
     cJSON_AddNumberToObject(root, "psram_total", heap_caps_get_total_size(MALLOC_CAP_SPIRAM));
+    cJSON_AddNumberToObject(root, "cpu_mhz", esp_clk_cpu_freq() / 1000000);
     cJSON_AddNumberToObject(root, "psram_free", heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     cJSON_AddNumberToObject(root, "psram_largest", psram_largest);
     // Wi-Fi берёт буферы кадров из internal (#FW-50). int_* включают DMA-резерв
@@ -2169,6 +2179,7 @@ static esp_err_t handle_system(httpd_req_t *req)
             s_fs_total = t; s_fs_used = u; s_fs_at = now_us;
         }
     }
+    cJSON_AddNumberToObject(root,"wf_dl_fallback",wf_dl_fallback_count());
     cJSON_AddNumberToObject(root, "flash_total", (double)s_fs_total);
     cJSON_AddNumberToObject(root, "flash_used", (double)s_fs_used);
     cJSON_AddStringToObject(root, "fs_state", spectrum_fs_state());   // F01
@@ -2176,6 +2187,7 @@ static esp_err_t handle_system(httpd_req_t *req)
     wifi_ap_record_t ap;
     if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
         cJSON_AddNumberToObject(root, "rssi", ap.rssi);
+        cJSON_AddNumberToObject(root, "wifi_channel", ap.primary);
         cJSON_AddStringToObject(root, "ssid", (char *)ap.ssid);
     }
     // #FIELD-6: сетевой режим + статус полевого AP + источник времени (для system.html).
@@ -2749,11 +2761,12 @@ static esp_err_t handle_healthcheck(httpd_req_t *req)
 {
     bool usb = usb_host_cdc_is_connected();
     bool wifi = wifi_is_connected();
+    bool network = wifi;
     int64_t uptime_us = esp_timer_get_time();
     const spectrum_data_t *sp = spectrum_get_current();
 
     httpd_resp_set_type(req, "application/json");
-    if (usb && wifi) {
+    if (usb && network) {
         httpd_resp_set_status(req, "200 OK");
     } else {
         httpd_resp_set_status(req, "503 Service Unavailable");
@@ -2763,7 +2776,7 @@ static esp_err_t handle_healthcheck(httpd_req_t *req)
     snprintf(buf, sizeof(buf),
         "{\"status\":\"%s\",\"analyzer_connected\":%s,\"wifi_connected\":%s,"
         "\"uptime_sec\":%.1f,\"spectrum_valid\":%s}",
-        (usb && wifi) ? "ok" : "degraded",
+        (usb && network) ? "ok" : "degraded",
         usb ? "true" : "false",
         wifi ? "true" : "false",
         (double)uptime_us / 1000000.0,
@@ -3024,7 +3037,7 @@ uint32_t web_server_http_idle_s(void)
     return (now_ms - s_activity.last_user_event_ms) / 1000;
 }
 
-void web_server_init(void)
+bool web_server_init(void)
 {
     csrf_generate();
     http_io_gate_init();           // #PERF-2
@@ -3045,7 +3058,7 @@ void web_server_init(void)
     // Добавляешь эндпоинт — пересчитай:
     //   awk '/httpd_uri_t uris\[\]/,/^    };/' main/web_server.c | grep -cE '^\s*\{"/'
     //   grep -cE '^\s*reg\(server' main/web_waterfall.c   (+1 на /ws/waterfall)
-    config.max_uri_handlers = 90;
+    config.max_uri_handlers = 96;
     config.stack_size = 8192;
     config.max_open_sockets = HTTPD_MAX_OPEN_SOCKETS;   // socket_budget.h: 19 + 3 внутр. + 2 tcp_bridge = 24 (проверка при сборке)
     config.lru_purge_enable = true;      // при исчерпании пула закрыть LRU-соединение, не отказывать (errno 23)
@@ -3068,10 +3081,11 @@ void web_server_init(void)
     config.keep_alive_interval = 5;
     config.keep_alive_count = 3;
 
+    bool routes_ok=true;
     httpd_handle_t server = NULL;
     if (httpd_start(&server, &config) != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start HTTP server");
-        return;
+        return false;
     }
 
     const httpd_uri_t uris[] = {
@@ -3163,12 +3177,14 @@ void web_server_init(void)
         // раньше молча роняло ПОСЛЕДНИЙ маршрут (класс уже стоил инцидента
         // с лимитом 45) -- теперь хотя бы громкий ESP_LOGE с именем URI.
         esp_err_t rerr = httpd_register_uri_handler(server, &entry);
+        if (rerr != ESP_OK) routes_ok=false;
         if (rerr != ESP_OK)
             ESP_LOGE(TAG, "issue#52b: register '%s' failed: %s", uris[i].uri, esp_err_to_name(rerr));
     }
 
-    web_waterfall_register(server);      // /waterfall, /api/waterfall/*, /ws/waterfall
+    if (!web_waterfall_register(server)) routes_ok=false;      // /waterfall, /api/waterfall/*, /ws/waterfall
     httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, handle_404);
 
     ESP_LOGI(TAG, "Web server started on port %d", config.server_port);
+    return routes_ok;
 }

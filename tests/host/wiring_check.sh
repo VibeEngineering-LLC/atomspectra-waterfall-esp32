@@ -166,7 +166,9 @@ if [ -f ../web/index.html ]; then
     # S-01 (1.2.30): страницы шлют CSRF-токен на тяжёлых GET
     need ../web/service.html   2 'await gget("/api/settings/backup");'
     need ../web/system.html    1 'await gget("/api/ota/github/check")'
-    need ../web/waterfall.html 1 'hf.call(window,"/api/waterfall/window?rows=256",{headers:{"X-CSRF-Token":csrfToken}})'
+    need ../web/waterfall.html 1 'recFetchAb("/api/waterfall/window?rows=256")'
+    need ../web/waterfall.html 1 'async function recFetchAb(u){'
+    need ../web/waterfall.html 1 'hf.call(window,u,{signal:run.signal,headers:{"X-CSRF-Token":csrfToken}})'
 fi
 # S-01 (1.2.30): тяжёлые GET требуют CSRF-токен на стороне платы (отступ: закомментированная строка не считается)
 need web_server.c    2 '    if (!csrf_check(req)) return ESP_FAIL;   // S-01 (1.2.30)'
@@ -212,7 +214,7 @@ need ../web/waterfall.html 1 'if(!r.ok)lg("stop: HTTP "+r.status);'
 # P2-2 журнал: обрыв потока = ESP_FAIL (не «успешный» 200), P2-3 клиент окна с токеном, P1-1 режим шва по sha256
 need web_waterfall.c 1 '    if (rc != ESP_OK) httpd_sess_trigger_close(j.req->handle, httpd_req_to_sockfd(j.req));'
 need web_waterfall.c 1 '    if (s_dl_active) return wf_dl_busy(req);'
-need web_waterfall.c 1 '    if (xTaskCreatePinnedToCore(wf_dl_task, "wf_dl", WF_DL_STACK, j, 5, NULL, 1) != pdPASS) {'
+need web_waterfall.c 1 '    if (xTaskCreatePinnedToCore(wf_dl_task, "wf_dl", WF_DL_STACK, j, h == h_history ? 1 : 5, NULL, 1) != pdPASS) {'
 need debug_log_ring.c 2 'err = ESP_FAIL; break; }'
 need ../scripts/waterfall_n42.py 1 'headers={"X-CSRF-Token": tok}'
 need ../scripts/wf_pull_client.py 1 '        return h is not None and h == hashlib.sha256(blob).hexdigest()'

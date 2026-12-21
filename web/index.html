@@ -962,11 +962,8 @@ window.openZoomOverlay=function(sourcesFn,opts){
       Высота каждого по собственному аспекту; supersample (#UI-18) сохраняется (downscale=чётко). */
    var ratios=srcs.map(function(s){return s.canvas.height/s.canvas.width;});
    var sumR=ratios.reduce(function(a,b){return a+b;},0);
-   /* #UI-23: fill — растягиваем на весь вьюпорт по ширине и высоте (аспект не сохраняем).
-      hScale делит totH между источниками пропорционально их аспектам. */
-   var Wd=0.98*W;
-   var totH=0.96*H;
-   var hScale=totH/sumR;
+   var Wd=Math.min(0.98*W,0.96*H/sumR);
+   var totH=Wd*sumR,hScale=Wd;
    var ox=(W-Wd)/2,oy0=(H-totH)/2;
    /* #UI-24: контент закреплён — pan не выпускает панель за края; на fit-зуме строго по центру. */
    var L0=(ox-W/2)*zoom+W/2, R0=(ox+Wd-W/2)*zoom+W/2;
@@ -987,7 +984,7 @@ window.openZoomOverlay=function(sourcesFn,opts){
    });
   }
   /* #UI-19: вертикальный маркер курсора (screen-space CSS px) + readout */
-  if(mouse.inside){
+  if(mouse.inside&&pclip&&mouse.x>=pclip.left&&mouse.x<=pclip.right&&mouse.y>=pclip.top&&mouse.y<=pclip.bot){
    ctx.setTransform(dpr,0,0,dpr,0,0);
    ctx.strokeStyle="#34d3c0";ctx.lineWidth=1;ctx.setLineDash([5,4]);
    /* #UI-22: линия курсора обрезана по рамке панели, не на всю высоту канваса */
@@ -1001,7 +998,7 @@ window.openZoomOverlay=function(sourcesFn,opts){
     /* #UI-29: значения (cps/E/время) у перекрестья — multi-line бокс рядом с курсором */
     var Tx=(mouse.x-W/2-panX)/zoom+W/2, Ty=(mouse.y-H/2-panY)/zoom+H/2;
     var fracX=(Tx-cmap.x0)/cmap.w, fracY=(Ty-cmap.y0)/cmap.h;
-    var lbl=(fracX>=0&&fracX<=1)?opts.readout(fracX,fracY):null;
+    var lbl=(fracX>=0&&fracX<=1&&fracY>=0&&fracY<=1)?opts.readout(fracX,fracY):null;
     if(lbl){
      ctx.font="600 13px ui-monospace,monospace";
      var lines=(""+lbl).split("\n");

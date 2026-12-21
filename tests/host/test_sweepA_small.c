@@ -42,7 +42,7 @@ void wf_seg_pin_suite(void) {
     {
         wf_pull_pin_t p;
         wf_pin_init(&p);
-        CHECK(p.pull == WF_PIN_NONE);
+        CHECK(p.used == 0);
         for (uint32_t i = 0; i < WF_PIN_UNLINK_SLOTS; ++i) {
             CHECK(p.unlinking[i] == WF_PIN_NONE);
         }
@@ -63,8 +63,10 @@ void wf_seg_pin_suite(void) {
         /* Повторная фиксация того же слота должна пройти */
         CHECK(wf_pin_pull_try(&p, 7));
 
-        /* Попытка зафиксировать другой слот (8) должна провалиться, так как 7 занят */
-        CHECK(!wf_pin_pull_try(&p, 8));
+        /* Архив и просмотр могут читать разные файлы */
+        CHECK(wf_pin_pull_try(&p, 8));
+        wf_pin_pull_release(&p, 7);
+        CHECK(!wf_pin_unlink_begin(&p, 7));
         CHECK(wf_pin_pull_held(&p, 7));
 
         /* Попытка освободить слот 8 не должна повлиять на слот 7 */
@@ -74,7 +76,7 @@ void wf_seg_pin_suite(void) {
         /* Освобождение слота 7 должно сделать его свободным */
         wf_pin_pull_release(&p, 7);
         CHECK(!wf_pin_pull_held(&p, 7));
-        CHECK(p.pull == WF_PIN_NONE);
+        CHECK(p.used == 0);
 
         /* Теперь слот 8 должен быть доступен для фиксации */
         CHECK(wf_pin_pull_try(&p, 8));
@@ -123,7 +125,7 @@ void wf_seg_pin_suite(void) {
 
         /* Попытка зафиксировать слот 9 должна провалиться */
         CHECK(!wf_pin_pull_try(&p, 9));
-        CHECK(p.pull == WF_PIN_NONE);
+        CHECK(p.used == 0);
 
         /* Завершаем отсоединение слота 9 */
         wf_pin_unlink_end(&p, 9);

@@ -35,6 +35,7 @@ typedef struct {
 
 // Коды возврата wf_offload_set_cfg.
 #define WF_OFFLOAD_OK            0
+#define WF_OFFLOAD_ERR_TASK (-4)
 #define WF_OFFLOAD_ERR_NVS      (-1)   // ошибка записи NVS
 #define WF_OFFLOAD_ERR_BLOCKED  (-2)   // адрес запрещён (Народмон-бан)
 #define WF_OFFLOAD_ERR_INVALID  (-3)   // невалидный конфиг (url не "http://..." при enabled)

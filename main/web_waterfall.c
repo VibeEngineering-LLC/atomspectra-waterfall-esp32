@@ -1,4 +1,5 @@
 #include "atomspectra.h"
+#include "esp_app_desc.h"
 #include "calib_autoread.h"  // #AWF-12b F2: calib_is_missing — единый признак "задана"
 #include "spectrogram.h"
 #include "web_waterfall.h"
@@ -464,7 +465,8 @@ static esp_err_t h_export_aswf(httpd_req_t *req)
     http_io_gate_leave();
     return ok ? ESP_OK : ESP_FAIL;
 }
-typedef struct { httpd_req_t *req; bool head_sent; bool fail; uint32_t planned; } wf_hist_ctx_t;
+#include "wf_aggregate.h"
+typedef struct { wf_agg_t agg; httpd_req_t *req; bool head_sent; bool fail; uint32_t planned; uint16_t *packed; } wf_hist_ctx_t;
 
 /* Pin a segment for reading; returns true on success. */
 static bool hist_pin(void *ctx, uint32_t idx) {
@@ -495,6 +497,29 @@ static bool hist_emit(void *ctx, const wf_v7_record_t *rec, const uint16_t *row)
     memcpy(&h[8],  &session, 4);
     memcpy(&h[12], &seq,     4);
 
+    // ASWS opt-in: unchanged row metadata, LE pair count, then channel/value pairs.
+    // A dense row uses 0xffff and the original 8192 uint16_t values.
+    if(c->packed){
+        uint16_t *p=c->packed;
+        if (c->agg.span) {
+            memcpy(p,&c->agg.count,4);
+            p += 2;
+        }
+        memcpy(p,h,16);
+        unsigned n=0;
+        for(unsigned i=0;i<WF_CHANNELS;i++){
+            if(!row[i])continue;
+            if(n==WF_CHANNELS/2){n=UINT16_MAX;break;}
+            p[9+2*n]=i;p[10+2*n]=row[i];n++;
+        }
+        p[8]=n;
+        size_t bytes=18;
+        if(n==UINT16_MAX){memcpy(p+9,row,WF_ROW_BYTES);bytes+=WF_ROW_BYTES;}
+        else bytes+=4*n;
+        if (c->agg.span) bytes += 4;
+        if(httpd_resp_send_chunk(req,(char *)c->packed,bytes)!=ESP_OK)c->fail=true;
+        return !c->fail;
+    }
     if (httpd_resp_send_chunk(req, (const char *)h, sizeof(h)) != ESP_OK) {
         c->fail = true;
         return false;
@@ -514,6 +539,22 @@ static bool hist_emit(void *ctx, const wf_v7_record_t *rec, const uint16_t *row)
     return true;
 }
 
+static bool hist_flush(wf_hist_ctx_t *c)
+{
+    if (!c->agg.count) return true;
+    if (!hist_emit(c,&c->agg.packet,c->agg.sum)) return false;
+    c->agg.count = 0;
+    return true;
+}
+
+static bool hist_collect(void *ctx, const wf_v7_record_t *rec, const uint16_t *row)
+{
+    wf_hist_ctx_t *c = ctx;
+    if (wf_agg_split(&c->agg,rec,row,WF_CHANNELS) && !hist_flush(c)) return false;
+    wf_agg_push(&c->agg,rec,row,WF_CHANNELS);
+    return true;
+}
+
 /* HTTP handler: streams history rows in binary format. */
 static esp_err_t h_history(httpd_req_t *req) {
     /* 1. CSRF guard */
@@ -521,9 +562,13 @@ static esp_err_t h_history(httpd_req_t *req) {
 
     /* 2. Parse "rows" query param; default 256, clamp 1..256 */
     uint32_t want = 256;
+    bool pack=false;
     bool seg_mode = false;          /* 1.2.45: ?seg=<idx>&skip=<k>: rows of ONE segment (record view) */
     uint32_t seg_idx = 0, seg_skip = 0, seg_every = 1;   /* every=<n>: every n-th row (audit F5) */
-    char qs[64];
+    char qs[128];
+    uint32_t span=0, origin=0, step=0;
+    if (httpd_req_get_url_query_len(req)>=sizeof(qs))
+        return httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"query too long");
     if (httpd_req_get_url_query_str(req, qs, sizeof(qs)) == ESP_OK) {
         char qv[12];
         if (httpd_query_key_value(qs, "rows", qv, sizeof(qv)) == ESP_OK) {
@@ -531,6 +576,7 @@ static esp_err_t h_history(httpd_req_t *req) {
             if (want < 1)   want = 1;
             if (want > 256) want = 256;
         }
+        pack=httpd_query_key_value(qs,"pack",qv,sizeof(qv))==ESP_OK && !strcmp(qv,"1");
         if (httpd_query_key_value(qs, "seg", qv, sizeof(qv)) == ESP_OK) {
             seg_mode = true;
             seg_idx = strtoul(qv, NULL, 10);
@@ -539,6 +585,18 @@ static esp_err_t h_history(httpd_req_t *req) {
             seg_skip = strtoul(qv, NULL, 10);
         if (httpd_query_key_value(qs, "every", qv, sizeof(qv)) == ESP_OK)
             seg_every = strtoul(qv, NULL, 10);
+        if (httpd_query_key_value(qs,"agg",qv,sizeof(qv))==ESP_OK) {
+            span=strtoul(qv,NULL,10);
+            if (httpd_query_key_value(qs,"origin",qv,sizeof(qv))==ESP_OK)
+                origin=strtoul(qv,NULL,10);
+            if (httpd_query_key_value(qs,"step",qv,sizeof(qv))==ESP_OK)
+                step=strtoul(qv,NULL,10);
+            if (!pack || !seg_mode || seg_every!=1 || !step || span<step || span>604800)
+                return httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"invalid aggregation");
+            /* Retain the sd6 response bound unless the viewer opts in. */
+            bool wide = httpd_query_key_value(qs,"wide",qv,sizeof(qv))==ESP_OK && !strcmp(qv,"1");
+            if ((!wide || span / step < 4) && want > 128) want = 128;
+        }
     }
     /* 3. "rows" is already the flash-row count the page still needs (it asks 256 minus
      * the rows /window gave it); ring rows are excluded below by skip_ring, so they are
@@ -604,26 +662,35 @@ static esp_err_t h_history(httpd_req_t *req) {
     q.work     = hw;
     q.pin      = hist_pin;
     q.unpin    = hist_unpin;
-    q.emit     = hist_emit;
+    q.emit     = span ? hist_collect : hist_emit;
     q.ctx      = &c;
 
     /* 8. Set content type and send the 12-byte file header before any record */
     httpd_resp_set_type(req, "application/octet-stream");
 
     uint8_t hdr[12];
-    memcpy(&hdr[0], "ASWH", 4);
+    if(pack && seg_mode)c.packed=heap_caps_malloc(WF_ROW_BYTES+22,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if (span) {
+        c.agg.span=span;
+        c.agg.origin=origin;
+        c.agg.step=step;
+        c.agg.sum=heap_caps_malloc(WF_ROW_BYTES,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+        if (!c.agg.sum || !c.packed) {
+            httpd_resp_set_status(req,"503 Service Unavailable");
+            httpd_resp_sendstr(req,"aggregation memory");
+            c.fail=true;
+            goto cleanup_history;
+        }
+    }
+    memcpy(&hdr[0], span?"ASWA":c.packed?"ASWS":"ASWH", 4);
     uint32_t ch = WF_CHANNELS;
     uint32_t planned = want; /* upper bound; client counts records by body length */
     memcpy(&hdr[4], &ch, 4);
     memcpy(&hdr[8], &planned, 4);
 
     if (httpd_resp_send_chunk(req, (const char *)hdr, sizeof(hdr)) != ESP_OK) {
-        heap_caps_free(reg);
-        heap_caps_free(segs);
-        heap_caps_free(buf);
-        heap_caps_free(hw);
-        http_io_gate_leave();
-        return ESP_FAIL;
+        c.fail=true;
+        goto cleanup_history;
     }
     c.head_sent = true;
 
@@ -632,13 +699,17 @@ static esp_err_t h_history(httpd_req_t *req) {
         if (seg_mode) {
             q.skip_ring = false;   /* a record shows every row of its segments, ring rows included */
             wf_hist_seg(&q, seg_idx, seg_skip, seg_every);
+            if (span && !c.fail) hist_flush(&c);
         } else {
             wf_hist_run(&q, segs, (uint32_t)n, NULL);
         }
 
     }
 
+cleanup_history:
+    heap_caps_free(c.agg.sum);
     /* 10. Cleanup and terminate chunked response */
+    heap_caps_free(c.packed);
     heap_caps_free(reg);
     heap_caps_free(segs);
     heap_caps_free(buf);
@@ -1205,9 +1276,19 @@ static esp_err_t h_segment_delete(httpd_req_t *req)
 
 static esp_err_t h_page(httpd_req_t *req)
 {
-    extern const uint8_t waterfall_html_start[] asm("_binary_waterfall_html_start");
-    extern const uint8_t waterfall_html_end[]   asm("_binary_waterfall_html_end");
+    extern const uint8_t waterfall_html_start[] asm("_binary_waterfall_html_gz_start");
+    extern const uint8_t waterfall_html_end[]   asm("_binary_waterfall_html_gz_end");
     httpd_resp_set_type(req, "text/html");
+    char tag[24],match[32];
+    const uint8_t *sha=esp_app_get_description()->app_elf_sha256;
+    snprintf(tag,sizeof tag,"\"wf-%02x%02x%02x%02x%02x%02x%02x%02x\"",sha[0],sha[1],sha[2],sha[3],sha[4],sha[5],sha[6],sha[7]);
+    httpd_resp_set_hdr(req,"ETag",tag);
+    httpd_resp_set_hdr(req,"Cache-Control","private, no-cache");
+    if(httpd_req_get_hdr_value_str(req,"If-None-Match",match,sizeof match)==ESP_OK && !strcmp(tag,match)){
+        httpd_resp_set_status(req,"304 Not Modified");
+        return httpd_resp_send(req,NULL,0);
+    }
+    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
     httpd_resp_send(req, (const char *)waterfall_html_start,
                     waterfall_html_end - waterfall_html_start);
     return ESP_OK;
@@ -1315,6 +1396,7 @@ static esp_err_t h_offload_set(httpd_req_t *req)
     if (r == WF_OFFLOAD_OK) { httpd_resp_sendstr(req, "{\"ok\":true}"); return ESP_OK; }
     const char *e = (r == WF_OFFLOAD_ERR_BLOCKED) ? "narodmon-blocked"
                   : (r == WF_OFFLOAD_ERR_INVALID) ? "invalid-url"
+                  : (r == WF_OFFLOAD_ERR_TASK) ? "task-memory"
                   : (r == WF_OFFLOAD_ERR_NVS)     ? "nvs" : "error";
     char msg[64];
     snprintf(msg, sizeof(msg), "{\"ok\":false,\"err\":\"%s\"}", e);
@@ -1438,6 +1520,7 @@ static esp_err_t wf_activity_trampoline(httpd_req_t *req)
     return s_wf_wrap_handlers[idx](req);
 }
 
+static bool s_route_failed;
 static void reg(httpd_handle_t srv, const char *uri, httpd_method_t m,
                 esp_err_t (*h)(httpd_req_t *))
 {
@@ -1451,6 +1534,7 @@ static void reg(httpd_handle_t srv, const char *uri, httpd_method_t m,
                        .user_ctx = (void *)(intptr_t)idx };
     // issue #52b (sweep-B задача 7): громкий отказ вместо тихого 404.
     esp_err_t rerr = httpd_register_uri_handler(srv, &u);
+    if (rerr != ESP_OK) s_route_failed=true;
     if (rerr != ESP_OK)
         ESP_LOGE(TAG, "issue#52b: register '%s' failed: %s", uri, esp_err_to_name(rerr));
 }
@@ -1460,6 +1544,8 @@ static void reg(httpd_handle_t srv, const char *uri, httpd_method_t m,
 #define WF_DL_MAX         1      // одновременно одна выдача: внутренняя RAM под стек задачи ограничена
 #define WF_DL_STACK       6144   // 7168 был на пределе крупнейшего внутреннего блока (7168 Б на гейте 1.2.30); запас смотреть по логу «wf_dl: stack min free»
 static volatile int s_dl_active;
+static uint32_t s_dl_fallback;
+uint32_t wf_dl_fallback_count(void){return __atomic_load_n(&s_dl_fallback,__ATOMIC_RELAXED);}
 typedef struct { httpd_req_t *req; esp_err_t (*h)(httpd_req_t *); volatile int *cnt; } wf_dl_job_t;
 
 static void wf_dl_task(void *arg)
@@ -1499,10 +1585,11 @@ static esp_err_t wf_dl_async(httpd_req_t *req, esp_err_t (*h)(httpd_req_t *), vo
         return wf_dl_busy(req);
     }
     j->req = cp; j->h = h; j->cnt = cnt;
-    if (xTaskCreatePinnedToCore(wf_dl_task, "wf_dl", WF_DL_STACK, j, 5, NULL, 1) != pdPASS) {
+    if (xTaskCreatePinnedToCore(wf_dl_task, "wf_dl", WF_DL_STACK, j, h == h_history ? 1 : 5, NULL, 1) != pdPASS) {
         // Живой гейт 1.2.30: крупнейший свободный блок внутренней RAM ~7 КБ — стек может не поместиться. Не отказ, а прежнее
         // поведение: обработчик выполняется здесь же (поток httpd занят, как до 1.2.30), копия запроса закрывается как обычно.
         free(j);
+        __atomic_fetch_add(&s_dl_fallback,1,__ATOMIC_RELAXED);
         ESP_LOGW(TAG, "wf_dl: task create failed (int largest %u) -> synchronous fallback",
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         esp_err_t rc = h(cp);
@@ -1539,7 +1626,7 @@ static esp_err_t h_clear_async(httpd_req_t *req)
 }
 static esp_err_t h_segdel_async(httpd_req_t *req)  { return wf_dl_async(req, h_segment_delete, &s_ctl_active, WF_CTL_MAX); }
 
-void web_waterfall_register(httpd_handle_t server)
+bool web_waterfall_register(httpd_handle_t server)
 {
     s_server = server;
     if (!s_ws_mutex) s_ws_mutex = xSemaphoreCreateMutex();
@@ -1581,5 +1668,5 @@ void web_waterfall_register(httpd_handle_t server)
         ESP_LOGE(TAG, "issue#52b: register '/ws/waterfall' failed: %s", esp_err_to_name(ws_rerr));
 
     spectrogram_set_row_cb(wf_broadcast);
-    ESP_LOGI(TAG, "waterfall endpoints registered");
+    return !s_route_failed && ws_rerr==ESP_OK;
 }

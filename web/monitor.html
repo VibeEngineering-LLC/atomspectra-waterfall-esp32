@@ -133,6 +133,7 @@ header{ flex-wrap:wrap; gap:10px; padding:12px 12px; }
 <label class="mut" style="font-size:11px;margin-left:auto;display:flex;align-items:center;gap:8px"><span data-i18n="chart.smaWin">Окно SMA, отсчётов</span>
 <input type="number" id="smaWin" min="2" max="200" step="1" value="10" oninput="try{localStorage.setItem('aswf-sma-win',this.value)}catch(e){};drawChart()" style="width:64px;background:#0d110c;color:var(--txt);border:1px solid #2a322a;padding:4px 8px;border-radius:6px;font-family:inherit;font-size:12px"></label>
 </div>
+<div id="wf-quality"></div>
 <canvas id="chart" width="1400" height="300"></canvas>
 </section>
 
@@ -315,6 +316,7 @@ async function livePoll(){
  var r;
  try{ r=await(await fetch("/api/spectrum/meta.json",{cache:"no-store"})).json(); }
  catch(e){
+  window.WFQuality?.meta(null);
   document.getElementById("dev-dot").classList.add("off");
   document.getElementById("dev-stat").textContent=t("dev.chipOff");
   return;
@@ -329,6 +331,7 @@ async function livePoll(){
  if(total!==null)document.getElementById("live-total").textContent=total.toLocaleString(lcl());
  if(time!==null) document.getElementById("live-time").textContent=time.toLocaleString(lcl());
  /* #MX-13 (1.2.34, #62): средний CPS за набор = total / live (живое время, с, из meta.json); формула avgCps — common-time.js; нет live — «—» */
+ window.WFQuality?.meta(r);
  var avg=(typeof avgCps==="function")?avgCps(total,r.live):null;  /* common-time.js подключён перед inline-скриптом (OPT-12); проверка typeof — на случай сбоя загрузки файла */ document.getElementById("live-avg").textContent=(avg===null)?"—":avg.toFixed(2);
 }
 
@@ -391,6 +394,7 @@ async function syncSeries(){
    var r=await(await fetch("/api/monitor/series?since="+since,{cache:"no-store"})).json();
    if(!r||typeof r.next_seq!=="number")break;
    if(gen!==syncGen){ pend=[]; break; }   // #MON-2: пока ждали — сменился режим, сэмплы не наши
+   window.WFQuality?.series(r);
    if(handleEpoch(r)){ pend=[]; frozen=false; collecting=running||viewRing; if(!collecting)break; }
    lastNextSeq=r.next_seq;
    // #MON-2: первый ответ в режиме просмотра — стартуем с начала кольца платы
