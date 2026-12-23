@@ -1,0 +1,15 @@
+[workspace]
+members = ["wiznet"]
+resolver = "3"
+
+[package]
+name = "wf-ethernet"
+edition = "2024"
+version = "0.8.0"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+embassy-net = { version = "=0.9.1", default-features = false, features = ["dhcpv4-hostname"] }
