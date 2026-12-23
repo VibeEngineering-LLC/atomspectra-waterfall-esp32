@@ -1,0 +1,16 @@
+[package]
+name="wf-stream"
+version="0.4.1"
+edition="2024"
+publish=false
+[lib]
+path="lib.rs"
+[dependencies]
+embassy-usb-driver="=0.3.0"
+wf-native-design={path="../core/native-design"}
+wf-native-io={path="../core/native-03"}
+[dev-dependencies]
+critical-section={version="1",features=["std"]}
+embassy-time={version="0.5.2",features=["std","generic-queue-8"]}
+[profile.release]
+panic="abort"
