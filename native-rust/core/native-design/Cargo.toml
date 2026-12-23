@@ -1,0 +1,17 @@
+[package]
+name="wf-native-design"
+edition="2021"
+version="0.1.0"
+publish=false
+[lib]
+path="lib.rs"
+[profile.release]
+panic="abort"
+
+[workspace]
+members=["ownership"]
+resolver="2"
+
+[dependencies]
+wf-ownership={path="ownership"}
+heapless = { version = "=0.9.4", default-features = false }
